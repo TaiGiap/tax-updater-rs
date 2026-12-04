@@ -1,12 +1,15 @@
 use crate::models::{
-    AppManifest, InstalledToolInfo, LogLevel, Manifest, ToolKind, ToolManifest, WorkerEvent,
+    compare_versions, AppManifest, InstalledToolInfo, LogLevel, Manifest, ToolKind, ToolManifest,
+    WorkerEvent,
 };
 use crate::registry::{
-    detect_installed_tool, find_htkk_datafiles_dir, resolve_htkk_target_datafiles_dir,
+    decode_xml_bytes, detect_installed_tool, find_htkk_datafiles_dir_with_checked,
+    resolve_htkk_target_datafiles_dir,
 };
 use chrono::Local;
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -230,8 +233,29 @@ fn extract_zip(zip_path: &Path, extract_dir: &Path, tx: &Sender<WorkerEvent>) ->
     Ok(())
 }
 
-fn find_installer(dir: &Path, keyword: Option<&str>) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
+const PREREQ_PATH_KEYWORDS: &[&str] = &[
+    "issetupprerequisites",
+    "prerequisites",
+    "dotnetfx",
+    "vcredist",
+    "redist",
+];
+
+fn is_prerequisite_path(rel_path: &Path) -> bool {
+    let lower = rel_path.to_string_lossy().to_lowercase();
+    PREREQ_PATH_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn find_installer(dir: &Path, keyword: Option<&str>, tool_hint: Option<&str>) -> Option<PathBuf> {
+    let kw = keyword
+        .map(|k| k.trim().to_lowercase())
+        .filter(|k| !k.is_empty());
+    let hint = tool_hint
+        .map(|h| h.trim().to_lowercase())
+        .filter(|h| !h.is_empty());
+
+    let mut candidates: Vec<(u8, usize, u8, u8, u8, String, PathBuf)> = Vec::new();
+
     for entry in WalkDir::new(dir).into_iter().flatten() {
         if !entry.file_type().is_file() {
             continue;
@@ -241,26 +265,152 @@ fn find_installer(dir: &Path, keyword: Option<&str>) -> Option<PathBuf> {
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_lowercase());
-        if matches!(ext.as_deref(), Some("exe" | "msi")) {
-            candidates.push(path.to_path_buf());
+        let Some(ext_str) = ext.as_deref() else {
+            continue;
+        };
+        if !matches!(ext_str, "exe" | "msi") {
+            continue;
         }
+
+        let rel = path.strip_prefix(dir).unwrap_or(path);
+        let depth = rel.components().count();
+        let file_lower = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_lowercase())
+            .unwrap_or_default();
+        let rel_lower = rel.to_string_lossy().to_lowercase();
+
+        let prereq_rank: u8 = if is_prerequisite_path(rel) { 1 } else { 0 };
+        let is_htkk_hint = hint.as_deref().map(|h| h == "htkk").unwrap_or(false);
+        let setup_rank: u8 = if is_htkk_hint && file_lower == "htkk.msi" {
+            0
+        } else if file_lower == "setup.exe" {
+            1
+        } else if kw.as_deref().map(|k| file_lower.contains(k)).unwrap_or(false) {
+            2
+        } else {
+            3
+        };
+        let tool_rank: u8 = if hint
+            .as_deref()
+            .map(|h| file_lower.contains(h) || rel_lower.contains(h))
+            .unwrap_or(false)
+        {
+            0
+        } else {
+            1
+        };
+        let ext_rank: u8 = if is_htkk_hint {
+            if ext_str == "msi" { 0 } else { 1 }
+        } else if ext_str == "exe" {
+            0
+        } else {
+            1
+        };
+
+        candidates.push((
+            prereq_rank,
+            depth,
+            setup_rank,
+            tool_rank,
+            ext_rank,
+            rel_lower,
+            path.to_path_buf(),
+        ));
     }
 
-    if let Some(kw) = keyword.map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty()) {
-        if let Some(found) = candidates.iter().find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.to_lowercase().contains(&kw))
-                .unwrap_or(false)
-        }) {
-            return Some(found.clone());
+    candidates.sort_by(|a, b| {
+        (a.0, a.1, a.2, a.3, a.4, &a.5).cmp(&(b.0, b.1, b.2, b.3, b.4, &b.5))
+    });
+
+    candidates.into_iter().next().map(|c| c.6)
+}
+
+fn is_msi_compatible_arg(arg: &str) -> bool {
+    let lower = arg.trim().to_lowercase();
+    lower.starts_with("/q")
+        || lower == "/passive"
+        || lower == "/norestart"
+        || lower.starts_with("/l")
+        || lower.contains('=')
+}
+
+/// Xây dựng danh sách các bộ cờ cài đặt im lặng theo thứ tự ưu tiên (cờ từ manifest trước, sau đó cờ chuẩn).
+pub fn build_silent_install_candidates(ext: &str, manifest_args: &[String]) -> Vec<Vec<String>> {
+    let mut candidates: Vec<Vec<String>> = Vec::new();
+    let mut push_unique = |args: Vec<String>| {
+        if !args.is_empty() && !candidates.contains(&args) {
+            candidates.push(args);
         }
+    };
+
+    if ext.eq_ignore_ascii_case("msi") {
+        // Luôn ưu tiên chuẩn msiexec `/qn /norestart` trước; bỏ qua các cờ dành riêng cho exe như `/SILENT`, `/VERYSILENT`
+        let msi_manifest: Vec<String> = manifest_args
+            .iter()
+            .filter(|a| is_msi_compatible_arg(a))
+            .cloned()
+            .collect();
+        if !msi_manifest.is_empty() {
+            push_unique(msi_manifest);
+        }
+        push_unique(vec!["/qn".to_string(), "/norestart".to_string()]);
+        push_unique(vec!["/qb!".to_string(), "/norestart".to_string()]);
+    } else {
+        if !manifest_args.is_empty() {
+            push_unique(manifest_args.to_vec());
+        }
+        push_unique(vec![
+            "/VERYSILENT".to_string(),
+            "/SUPPRESSMSGBOXES".to_string(),
+            "/NORESTART".to_string(),
+        ]);
+        push_unique(vec!["/SILENT".to_string()]);
+        push_unique(vec!["/S".to_string()]);
+        push_unique(vec!["/qn".to_string()]);
     }
 
-    candidates.into_iter().next()
+    candidates
+}
+
+fn is_tool_at_least_version(kind: ToolKind, target_version: &str) -> bool {
+    let info = detect_installed_tool(kind);
+    if !info.installed {
+        return false;
+    }
+    match info.version.as_deref() {
+        Some(v) => compare_versions(v, target_version) != Ordering::Less,
+        None => true,
+    }
+}
+
+fn invoke_installer_once(
+    installer_path: &Path,
+    ext: &str,
+    args: &[String],
+) -> Result<Option<i32>, String> {
+    let status = if ext == "msi" {
+        let mut cmd = Command::new("msiexec.exe");
+        cmd.arg("/i").arg(installer_path);
+        cmd.args(args);
+        cmd.status()
+            .map_err(|e| format!("Không thể khởi chạy msiexec: {e}"))?
+    } else {
+        let mut cmd = Command::new(installer_path);
+        if !args.is_empty() {
+            cmd.args(args);
+        }
+        cmd.status()
+            .map_err(|e| format!("Không thể khởi chạy trình cài đặt: {e}"))?
+    };
+
+    Ok(status.code())
 }
 
 fn run_installer(
+    kind: ToolKind,
+    target_version: &str,
     installer_path: &Path,
     silent_args: &[String],
     tx: &Sender<WorkerEvent>,
@@ -271,42 +421,78 @@ fn run_installer(
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
 
+    let candidates = build_silent_install_candidates(&ext, silent_args);
+    let mut last_code: Option<i32> = None;
+
+    for (idx, args) in candidates.iter().enumerate() {
+        send_log(
+            tx,
+            LogLevel::Info,
+            format!(
+                "Đang chạy cài đặt im lặng (thử #{}) : {} (tham số: {:?})",
+                idx + 1,
+                installer_path.display(),
+                args
+            ),
+        );
+
+        let code = invoke_installer_once(installer_path, &ext, args)?;
+        last_code = code;
+
+        if code == Some(0) {
+            send_log(
+                tx,
+                LogLevel::Success,
+                "Cài đặt im lặng hoàn tất thành công (mã thoát: 0).",
+            );
+            return Ok(());
+        }
+
+        if is_tool_at_least_version(kind, target_version) {
+            send_log(
+                tx,
+                LogLevel::Warning,
+                format!(
+                    "Trình cài đặt kết thúc với mã {code:?}, nhưng đã phát hiện {} đạt phiên bản mục tiêu v{target_version}.",
+                    kind.display_name()
+                ),
+            );
+            return Ok(());
+        }
+
+        send_log(
+            tx,
+            LogLevel::Warning,
+            format!(
+                "Cài đặt im lặng với tham số {:?} kết thúc với mã {code:?}.",
+                args
+            ),
+        );
+    }
+
+    // Dự phòng an toàn: chạy bộ cài ở chế độ giao diện bình thường (không cờ im lặng)
     send_log(
         tx,
-        LogLevel::Info,
+        LogLevel::Warning,
         format!(
-            "Đang chạy trình cài đặt: {} (tham số: {:?})",
-            installer_path.display(),
-            silent_args
+            "Cài đặt im lặng chưa hoàn tất (mã cuối: {last_code:?}). Chuyển sang chạy trình cài đặt ở chế độ bình thường (có giao diện)..."
         ),
     );
 
-    let status = if ext == "msi" {
-        let mut cmd = Command::new("msiexec.exe");
-        cmd.arg("/i").arg(installer_path);
-        if silent_args.is_empty() {
-            cmd.args(["/qn", "/norestart"]);
-        } else {
-            cmd.args(silent_args);
-        }
-        cmd.status()
-            .map_err(|e| format!("Không thể khởi chạy msiexec: {e}"))?
-    } else {
-        let mut cmd = Command::new(installer_path);
-        if !silent_args.is_empty() {
-            cmd.args(silent_args);
-        }
-        cmd.status()
-            .map_err(|e| format!("Không thể khởi chạy trình cài đặt: {e}"))?
-    };
-
-    if status.success() {
-        send_log(tx, LogLevel::Success, "Cài đặt hoàn tất thành công.");
+    let fallback_code = invoke_installer_once(installer_path, &ext, &[])?;
+    if fallback_code == Some(0) || is_tool_at_least_version(kind, target_version) {
+        send_log(
+            tx,
+            LogLevel::Success,
+            format!(
+                "Cài đặt chế độ bình thường hoàn tất (mã thoát: {fallback_code:?})."
+            ),
+        );
         Ok(())
     } else {
         Err(format!(
-            "Trình cài đặt kết thúc với mã lỗi: {:?}",
-            status.code()
+            "Trình cài đặt kết thúc với mã lỗi: {fallback_code:?} và chưa phát hiện {} v{target_version} trên máy.",
+            kind.display_name()
         ))
     }
 }
@@ -515,11 +701,19 @@ fn backup_htkk_datafiles(
     info: &InstalledToolInfo,
     tx: &Sender<WorkerEvent>,
 ) -> Result<Option<PathBuf>, String> {
-    let Some(src_dir) = find_htkk_datafiles_dir(Some(info)) else {
+    let (found, checked) = find_htkk_datafiles_dir_with_checked(Some(info));
+    let Some(src_dir) = found else {
+        let checked_list = checked
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
         send_log(
             tx,
             LogLevel::Info,
-            "Không tìm thấy thư mục DataFiles của HTKK trên máy, bỏ qua bước sao lưu.",
+            format!(
+                "Không tìm thấy thư mục DataFiles của HTKK trên máy (đã kiểm tra: {checked_list}), bỏ qua bước sao lưu."
+            ),
         );
         return Ok(None);
     };
@@ -527,41 +721,223 @@ fn backup_htkk_datafiles(
     backup_datafiles_to_root(&src_dir, Path::new(HTKK_BACKUP_ROOT), Some(tx))
 }
 
-fn close_htkk_processes(tx: &Sender<WorkerEvent>) {
+fn close_tool_processes(kind: ToolKind, tx: &Sender<WorkerEvent>) {
+    let exe_names: &[&str] = match kind {
+        ToolKind::Htkk => &["HTKK.exe"],
+        ToolKind::ITaxViewer => &["iTaxViewer.exe", "javaw.exe"],
+    };
+
+    for exe_name in exe_names {
+        send_log(
+            tx,
+            LogLevel::Info,
+            format!("Đang kiểm tra và đóng tiến trình {exe_name} (nếu đang chạy)..."),
+        );
+        match Command::new("taskkill")
+            .args(["/F", "/IM", exe_name])
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    send_log(tx, LogLevel::Success, format!("Đã đóng tiến trình {exe_name}."));
+                } else {
+                    send_log(
+                        tx,
+                        LogLevel::Info,
+                        format!("Không có tiến trình {exe_name} nào đang chạy."),
+                    );
+                }
+            }
+            Err(e) => {
+                send_log(
+                    tx,
+                    LogLevel::Warning,
+                    format!("Không thể chạy taskkill cho {exe_name}: {e}"),
+                );
+            }
+        }
+    }
+}
+
+/// Tách chuỗi lệnh Windows (vd: `"C:\Program Files (x86)\iTax Viewer\unins000.exe" /SILENT`) thành `(exe, args)`.
+pub fn split_windows_command(raw: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end_quote = rest.find('"')?;
+        let exe = rest[..end_quote].trim().to_string();
+        let after = rest[end_quote + 1..].trim();
+        let args = if after.is_empty() {
+            Vec::new()
+        } else {
+            after.split_whitespace().map(|s| s.to_string()).collect()
+        };
+        if exe.is_empty() {
+            None
+        } else {
+            Some((exe, args))
+        }
+    } else if let Some(idx) = trimmed.to_lowercase().find(".exe") {
+        let split_at = idx + 4;
+        let exe = trimmed[..split_at].trim().to_string();
+        let after = trimmed[split_at..].trim();
+        let args = if after.is_empty() {
+            Vec::new()
+        } else {
+            after.split_whitespace().map(|s| s.to_string()).collect()
+        };
+        Some((exe, args))
+    } else {
+        let mut parts = trimmed.split_whitespace();
+        let exe = parts.next()?.to_string();
+        let args = parts.map(|s| s.to_string()).collect();
+        Some((exe, args))
+    }
+}
+
+fn is_msiexec_command(exe_path: &str) -> bool {
+    Path::new(exe_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| {
+            let lower = n.to_lowercase();
+            lower == "msiexec.exe" || lower == "msiexec"
+        })
+        .unwrap_or(false)
+}
+
+/// Chuẩn hóa tham số gỡ cài đặt cho `msiexec.exe`:
+/// chuyển `/i` hoặc `/I{GUID}` thành `/x {GUID}` và thêm `/qn /norestart` khi chạy im lặng.
+pub fn normalize_msiexec_uninstall_args(args: &[String], silent: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for arg in args {
+        let trimmed = arg.trim();
+        let lower = trimmed.to_lowercase();
+
+        if lower == "/i" || lower == "/x" {
+            out.push("/x".to_string());
+        } else if lower.starts_with("/i{") || lower.starts_with("/x{") {
+            out.push("/x".to_string());
+            out.push(trimmed[2..].to_string());
+        } else if !silent
+            && (lower.starts_with("/q") || lower == "/passive" || lower == "/norestart")
+        {
+            continue;
+        } else {
+            out.push(trimmed.to_string());
+        }
+    }
+
+    if silent {
+        if !out.iter().any(|a| a.to_lowercase().starts_with("/q")) {
+            out.push("/qn".to_string());
+        }
+        if !out.iter().any(|a| a.eq_ignore_ascii_case("/norestart")) {
+            out.push("/norestart".to_string());
+        }
+    }
+
+    out
+}
+
+fn is_inno_uninstaller(exe_path: &str) -> bool {
+    Path::new(exe_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_lowercase().starts_with("unins"))
+        .unwrap_or(false)
+}
+
+fn ensure_inno_silent_args(args: &mut Vec<String>) {
+    let has_silent = args.iter().any(|a| {
+        let u = a.to_uppercase();
+        u == "/SILENT" || u == "/VERYSILENT"
+    });
+    if !has_silent {
+        args.push("/VERYSILENT".to_string());
+    }
+    for flag in ["/SUPPRESSMSGBOXES", "/NORESTART"] {
+        if !args.iter().any(|a| a.eq_ignore_ascii_case(flag)) {
+            args.push(flag.to_string());
+        }
+    }
+}
+
+fn strip_silent_args(args: &[String]) -> Vec<String> {
+    args.iter()
+        .filter(|a| {
+            let u = a.to_uppercase();
+            !matches!(
+                u.as_str(),
+                "/VERYSILENT" | "/SILENT" | "/SUPPRESSMSGBOXES" | "/NORESTART"
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+fn execute_uninstall_step(
+    cmd_str: &str,
+    silent: bool,
+    manifest_silent_args: &[String],
+    tx: &Sender<WorkerEvent>,
+    name: &str,
+) -> Result<Option<i32>, String> {
+    if let Some((exe, mut args)) = split_windows_command(cmd_str) {
+        if is_msiexec_command(&exe) {
+            args = normalize_msiexec_uninstall_args(&args, silent);
+        } else if silent {
+            if !manifest_silent_args.is_empty() {
+                args = manifest_silent_args.to_vec();
+            } else if is_inno_uninstaller(&exe) {
+                ensure_inno_silent_args(&mut args);
+            }
+        } else {
+            args = strip_silent_args(&args);
+        }
+
+        send_log(
+            tx,
+            LogLevel::Info,
+            format!(
+                "Đang chạy trình gỡ cài đặt {name} ({}): \"{}\" {}",
+                if silent { "im lặng" } else { "bình thường" },
+                exe,
+                args.join(" ")
+            ),
+        );
+
+        let status = Command::new(&exe)
+            .args(&args)
+            .status()
+            .map_err(|e| format!("Không thể chạy trình gỡ cài đặt {name} ({exe}): {e}"))?;
+        return Ok(status.code());
+    }
+
     send_log(
         tx,
         LogLevel::Info,
-        "Đang kiểm tra và đóng tiến trình HTKK.exe (nếu đang chạy)...",
+        format!("Đang gỡ cài đặt {name} bằng lệnh: {cmd_str}"),
     );
-    match Command::new("taskkill")
-        .args(["/F", "/IM", "HTKK.exe"])
-        .output()
-    {
-        Ok(out) => {
-            if out.status.success() {
-                send_log(tx, LogLevel::Success, "Đã đóng tiến trình HTKK.exe.");
-            } else {
-                // Mã thoát 128 trên Windows thường là "không tìm thấy tiến trình"
-                send_log(tx, LogLevel::Info, "Không có tiến trình HTKK.exe nào đang chạy.");
-            }
-        }
-        Err(e) => {
-            send_log(
-                tx,
-                LogLevel::Warning,
-                format!("Không thể chạy taskkill cho HTKK.exe: {e}"),
-            );
-        }
-    }
+    let status = Command::new("cmd")
+        .args(["/C", cmd_str])
+        .status()
+        .map_err(|e| format!("Không thể chạy lệnh gỡ cài đặt {name}: {e}"))?;
+    Ok(status.code())
 }
 
 fn run_uninstall_command(
     kind: ToolKind,
     info: &InstalledToolInfo,
+    silent: bool,
+    manifest_silent_args: &[String],
     tx: &Sender<WorkerEvent>,
 ) -> Result<(), String> {
     let name = kind.display_name();
-    let cmd_str = info
+    let silent_cmd = info
         .quiet_uninstall_string
         .as_deref()
         .or(info.uninstall_string.as_deref())
@@ -569,31 +945,134 @@ fn run_uninstall_command(
             format!("Không tìm thấy lệnh gỡ cài đặt (UninstallString) trong Registry cho {name}.")
         })?;
 
-    send_log(
-        tx,
-        LogLevel::Info,
-        format!("Đang gỡ cài đặt {name} bằng lệnh: {cmd_str}"),
-    );
+    close_tool_processes(kind, tx);
 
-    let status = Command::new("cmd")
-        .args(["/C", cmd_str])
-        .status()
-        .map_err(|e| format!("Không thể chạy lệnh gỡ cài đặt {name}: {e}"))?;
+    let code = execute_uninstall_step(silent_cmd, silent, manifest_silent_args, tx, name)?;
+    if code == Some(0) {
+        send_log(tx, LogLevel::Success, format!("Đã gỡ cài đặt {name} (mã thoát: 0)."));
+        return Ok(());
+    }
 
-    if status.success() {
-        send_log(tx, LogLevel::Success, format!("Đã gỡ cài đặt {name}."));
-        Ok(())
-    } else {
+    let after = detect_installed_tool(kind);
+    if !after.installed {
         send_log(
             tx,
             LogLevel::Warning,
             format!(
-                "Lệnh gỡ cài đặt {name} kết thúc với mã: {:?}.",
-                status.code()
+                "Lệnh gỡ cài đặt {name} kết thúc với mã {code:?}, nhưng không còn phát hiện {name} trên máy."
             ),
         );
-        Ok(())
+        return Ok(());
     }
+
+    if silent {
+        send_log(
+            tx,
+            LogLevel::Warning,
+            format!(
+                "Gỡ cài đặt im lặng {name} kết thúc với mã thoát {code:?} và phần mềm vẫn còn trên máy. Đang chạy lại trình gỡ ở chế độ bình thường..."
+            ),
+        );
+
+        let normal_cmd = info
+            .uninstall_string
+            .as_deref()
+            .unwrap_or(silent_cmd);
+        let code2 = execute_uninstall_step(normal_cmd, false, &[], tx, name)?;
+        let after2 = detect_installed_tool(kind);
+
+        if code2 == Some(0) {
+            send_log(
+                tx,
+                LogLevel::Success,
+                format!("Đã gỡ cài đặt {name} ở chế độ bình thường (mã thoát: 0)."),
+            );
+            return Ok(());
+        }
+        if !after2.installed {
+            send_log(
+                tx,
+                LogLevel::Warning,
+                format!(
+                    "Trình gỡ cài đặt {name} kết thúc với mã {code2:?}, nhưng không còn phát hiện {name} trên máy."
+                ),
+            );
+            return Ok(());
+        }
+
+        return Err(format!(
+            "Gỡ cài đặt {name} thất bại (mã thoát im lặng: {code:?}, mã thoát bình thường: {code2:?}) và phần mềm vẫn chưa được gỡ khỏi hệ thống."
+        ));
+    }
+
+    Err(format!(
+        "Gỡ cài đặt {name} thất bại (mã thoát: {code:?}) và phần mềm vẫn chưa được gỡ khỏi hệ thống."
+    ))
+}
+
+/// Đồng bộ thẻ `<AppVersion>` trong `<install_dir>\AutoUpdate\AppSchedulerCf.xml` theo phiên bản mới vừa cài.
+pub fn sync_htkk_app_scheduler_version(
+    install_dir: &Path,
+    target_version: &str,
+    tx: Option<&Sender<WorkerEvent>>,
+) -> Result<bool, String> {
+    let xml_path = install_dir.join("AutoUpdate").join("AppSchedulerCf.xml");
+    if !xml_path.is_file() {
+        return Ok(false);
+    }
+
+    let bytes = fs::read(&xml_path)
+        .map_err(|e| format!("Không thể đọc {}: {e}", xml_path.display()))?;
+    let is_utf16le = bytes.starts_with(&[0xFF, 0xFE]);
+    let content = decode_xml_bytes(&bytes);
+    let lower = content.to_lowercase();
+
+    let Some(open_start) = lower.find("<appversion") else {
+        return Ok(false);
+    };
+    let Some(rel_gt) = lower[open_start..].find('>') else {
+        return Ok(false);
+    };
+    let value_start = open_start + rel_gt + 1;
+    let Some(rel_close) = lower[value_start..].find("</appversion>") else {
+        return Ok(false);
+    };
+    let value_end = value_start + rel_close;
+
+    let current_val = content[value_start..value_end].trim();
+    if current_val == target_version.trim() {
+        return Ok(false);
+    }
+
+    let updated = format!(
+        "{}{}{}",
+        &content[..value_start],
+        target_version.trim(),
+        &content[value_end..]
+    );
+
+    if is_utf16le {
+        let mut out = vec![0xFFu8, 0xFEu8];
+        for u in updated.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&xml_path, out)
+            .map_err(|e| format!("Không thể ghi {}: {e}", xml_path.display()))?;
+    } else {
+        fs::write(&xml_path, updated.as_bytes())
+            .map_err(|e| format!("Không thể ghi {}: {e}", xml_path.display()))?;
+    }
+
+    opt_log(
+        tx,
+        LogLevel::Info,
+        format!(
+            "Đã đồng bộ <AppVersion> trong {} thành v{}.",
+            xml_path.display(),
+            target_version.trim()
+        ),
+    );
+    Ok(true)
 }
 
 pub fn install_or_update_tool(
@@ -608,14 +1087,12 @@ pub fn install_or_update_tool(
         format!("=== Bắt đầu cài đặt / cập nhật {name} v{} ===", tool.version),
     );
 
-    let mut htkk_old_info: Option<InstalledToolInfo> = None;
+    let old_info = detect_installed_tool(kind);
     let mut htkk_backup_dir: Option<PathBuf> = None;
 
     if kind == ToolKind::Htkk {
-        let old_info = detect_installed_tool(ToolKind::Htkk);
         // CHỐT CHẶN AN TOÀN: Phải sao lưu & đối chiếu thành công trước khi làm bất kỳ thao tác gỡ/cài nào.
         htkk_backup_dir = backup_htkk_datafiles(&old_info, tx)?;
-        htkk_old_info = Some(old_info);
     }
 
     let work_dir = temp_work_dir()?;
@@ -629,13 +1106,21 @@ pub fn install_or_update_tool(
         let extract_dir = work_dir.join(format!("{name}_extracted"));
         extract_zip(&zip_path, &extract_dir, tx)?;
 
-        let found = find_installer(&extract_dir, tool.installer_keyword.as_deref()).ok_or_else(
-            || {
-                format!(
-                    "Không tìm thấy file cài đặt (.exe/.msi) trong gói ZIP của {name}."
-                )
-            },
-        )?;
+        let found = find_installer(
+            &extract_dir,
+            tool.installer_keyword.as_deref(),
+            Some(name),
+        )
+        .ok_or_else(|| {
+            format!(
+                "Không tìm thấy file cài đặt (.exe/.msi) trong gói ZIP của {name}."
+            )
+        })?;
+        send_log(
+            tx,
+            LogLevel::Info,
+            format!("Đã chọn bộ cài đặt: {}", found.display()),
+        );
         found
     } else {
         let ext = if pkg_type == "msi" { "msi" } else { "exe" };
@@ -644,21 +1129,17 @@ pub fn install_or_update_tool(
         exe_path
     };
 
-    if kind == ToolKind::Htkk {
-        close_htkk_processes(tx);
-        if let Some(old_info) = &htkk_old_info {
-            if old_info.installed
-                && (old_info.quiet_uninstall_string.is_some()
-                    || old_info.uninstall_string.is_some())
-            {
-                let _ = tx.send(WorkerEvent::Progress {
-                    downloaded: 1,
-                    total: Some(1),
-                    stage: "Đang gỡ HTKK phiên bản cũ...".to_string(),
-                });
-                run_uninstall_command(ToolKind::Htkk, old_info, tx)?;
-            }
-        }
+    if old_info.installed
+        && (old_info.quiet_uninstall_string.is_some() || old_info.uninstall_string.is_some())
+    {
+        let _ = tx.send(WorkerEvent::Progress {
+            downloaded: 1,
+            total: Some(1),
+            stage: format!("Đang gỡ {name} phiên bản cũ..."),
+        });
+        run_uninstall_command(kind, &old_info, true, &tool.uninstall_silent_args, tx)?;
+    } else {
+        close_tool_processes(kind, tx);
     }
 
     let _ = tx.send(WorkerEvent::Progress {
@@ -667,20 +1148,35 @@ pub fn install_or_update_tool(
         stage: format!("Đang cài đặt {name}..."),
     });
 
-    run_installer(&installer_path, &tool.silent_args, tx)?;
-
-    let htkk = detect_installed_tool(ToolKind::Htkk);
-    let itaxviewer = detect_installed_tool(ToolKind::ITaxViewer);
+    run_installer(kind, &tool.version, &installer_path, &tool.silent_args, tx)?;
 
     if kind == ToolKind::Htkk {
+        let htkk_pre = detect_installed_tool(ToolKind::Htkk);
         let restore_src = htkk_backup_dir
             .or_else(|| find_latest_backup_dir(Path::new(HTKK_BACKUP_ROOT)));
         if let Some(bak_dir) = restore_src {
-            let target_dir = resolve_htkk_target_datafiles_dir(Some(&htkk));
+            let target_dir = resolve_htkk_target_datafiles_dir(Some(&htkk_pre));
             restore_datafiles_from_backup(&bak_dir, &target_dir, Some(tx))?;
+        }
+
+        let install_dir = htkk_pre
+            .install_location
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| {
+                resolve_htkk_target_datafiles_dir(Some(&htkk_pre))
+                    .parent()
+                    .map(Path::to_path_buf)
+            });
+        if let Some(dir) = install_dir {
+            if let Err(e) = sync_htkk_app_scheduler_version(&dir, &tool.version, Some(tx)) {
+                send_log(tx, LogLevel::Warning, e);
+            }
         }
     }
 
+    let htkk = detect_installed_tool(ToolKind::Htkk);
+    let itaxviewer = detect_installed_tool(ToolKind::ITaxViewer);
     let _ = tx.send(WorkerEvent::InstalledRefreshed { htkk, itaxviewer });
 
     Ok(())
@@ -694,10 +1190,9 @@ pub fn uninstall_tool(
     if kind == ToolKind::Htkk {
         // CHỐT CHẶN AN TOÀN: Backup & đối chiếu trước khi gỡ HTKK
         let _ = backup_htkk_datafiles(info, tx)?;
-        close_htkk_processes(tx);
     }
 
-    run_uninstall_command(kind, info, tx)?;
+    run_uninstall_command(kind, info, true, &[], tx)?;
 
     let htkk = detect_installed_tool(ToolKind::Htkk);
     let itaxviewer = detect_installed_tool(ToolKind::ITaxViewer);
@@ -845,5 +1340,174 @@ mod tests {
         assert!(res.is_none());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_find_installer_skips_prerequisites() {
+        let base = std::env::temp_dir().join(format!(
+            "tax_updater_find_inst_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let prereq_dir = base
+            .join("ISSetupPrerequisites")
+            .join("{3B599710-8114-4F91-B56D-A6E299E57B5F}");
+        let sub_dir = base.join("HTKK_5.8.6");
+        fs::create_dir_all(&prereq_dir).unwrap();
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let prereq_exe = prereq_dir.join("dotNetFx35setup.exe");
+        let main_exe = sub_dir.join("setup.exe");
+        fs::write(&prereq_exe, b"prereq").unwrap();
+        fs::write(&main_exe, b"main").unwrap();
+
+        let chosen = find_installer(&base, Some("setup"), Some("HTKK"));
+        assert_eq!(chosen, Some(main_exe));
+
+        // Nếu có thêm setup.exe ở thư mục gốc, ưu tiên depth nhỏ nhất (gốc)
+        let root_exe = base.join("setup.exe");
+        fs::write(&root_exe, b"root").unwrap();
+        let chosen_root = find_installer(&base, Some("setup"), Some("HTKK"));
+        assert_eq!(chosen_root, Some(root_exe));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_split_windows_command_and_inno_args() {
+        let (exe, args) =
+            split_windows_command(r#""C:\Program Files (x86)\iTax Viewer\unins000.exe" /SILENT"#)
+                .unwrap();
+        assert_eq!(exe, r"C:\Program Files (x86)\iTax Viewer\unins000.exe");
+        assert_eq!(args, vec!["/SILENT"]);
+        assert!(is_inno_uninstaller(&exe));
+
+        let mut silent_args = args.clone();
+        ensure_inno_silent_args(&mut silent_args);
+        assert!(silent_args.contains(&"/SUPPRESSMSGBOXES".to_string()));
+        assert!(silent_args.contains(&"/NORESTART".to_string()));
+
+        let normal_args = strip_silent_args(&silent_args);
+        assert!(normal_args.is_empty());
+    }
+
+    #[test]
+    fn test_build_silent_install_candidates() {
+        let exe_with_manifest =
+            build_silent_install_candidates("exe", &["/SILENT".to_string()]);
+        assert_eq!(exe_with_manifest[0], vec!["/SILENT".to_string()]);
+        assert!(exe_with_manifest.contains(&vec![
+            "/VERYSILENT".to_string(),
+            "/SUPPRESSMSGBOXES".to_string(),
+            "/NORESTART".to_string(),
+        ]));
+        assert!(exe_with_manifest.contains(&vec!["/S".to_string()]));
+        // Không bị trùng lặp /SILENT
+        assert_eq!(
+            exe_with_manifest
+                .iter()
+                .filter(|c| *c == &vec!["/SILENT".to_string()])
+                .count(),
+            1
+        );
+
+        let exe_empty = build_silent_install_candidates("exe", &[]);
+        assert_eq!(
+            exe_empty[0],
+            vec![
+                "/VERYSILENT".to_string(),
+                "/SUPPRESSMSGBOXES".to_string(),
+                "/NORESTART".to_string(),
+            ]
+        );
+
+        let msi_empty = build_silent_install_candidates("msi", &[]);
+        assert_eq!(msi_empty[0], vec!["/qn".to_string(), "/norestart".to_string()]);
+
+        // Với .msi, cờ /SILENT của exe không được truyền vào msiexec
+        let msi_with_exe_flag = build_silent_install_candidates("msi", &["/SILENT".to_string()]);
+        assert_eq!(
+            msi_with_exe_flag[0],
+            vec!["/qn".to_string(), "/norestart".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_find_installer_prefers_htkk_msi() {
+        let base = std::env::temp_dir().join(format!(
+            "tax_updater_htkk_msi_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let prereq_dir = base
+            .join("ISSetupPrerequisites")
+            .join("{3B599710-8114-4F91-B56D-A6E299E57B5F}");
+        fs::create_dir_all(&prereq_dir).unwrap();
+        fs::write(prereq_dir.join("dotNetFx35setup.exe"), b"prereq").unwrap();
+        fs::write(base.join("setup.exe"), b"setup").unwrap();
+        let msi_path = base.join("HTKK.msi");
+        fs::write(&msi_path, b"msi").unwrap();
+
+        let chosen = find_installer(&base, Some("setup"), Some("HTKK"));
+        assert_eq!(chosen, Some(msi_path));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_sync_htkk_app_scheduler_version() {
+        let base = std::env::temp_dir().join(format!(
+            "tax_updater_sync_xml_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let auto_dir = base.join("AutoUpdate");
+        fs::create_dir_all(&auto_dir).unwrap();
+        let xml_path = auto_dir.join("AppSchedulerCf.xml");
+        fs::write(&xml_path, "<Root><AppVersion>5.8.5</AppVersion></Root>").unwrap();
+
+        let changed = sync_htkk_app_scheduler_version(&base, "5.8.6", None).unwrap();
+        assert!(changed);
+        let updated = fs::read_to_string(&xml_path).unwrap();
+        assert_eq!(updated, "<Root><AppVersion>5.8.6</AppVersion></Root>");
+
+        let changed_again = sync_htkk_app_scheduler_version(&base, "5.8.6", None).unwrap();
+        assert!(!changed_again);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_normalize_msiexec_uninstall_args() {
+        let (exe, args) =
+            split_windows_command("MsiExec.exe /I{53B9335C-0849-4958-9E88-84E55F97929D}")
+                .unwrap();
+        assert!(is_msiexec_command(&exe));
+
+        let silent_args = normalize_msiexec_uninstall_args(&args, true);
+        assert_eq!(
+            silent_args,
+            vec![
+                "/x".to_string(),
+                "{53B9335C-0849-4958-9E88-84E55F97929D}".to_string(),
+                "/qn".to_string(),
+                "/norestart".to_string(),
+            ]
+        );
+
+        let normal_args = normalize_msiexec_uninstall_args(&silent_args, false);
+        assert_eq!(
+            normal_args,
+            vec![
+                "/x".to_string(),
+                "{53B9335C-0849-4958-9E88-84E55F97929D}".to_string(),
+            ]
+        );
     }
 }

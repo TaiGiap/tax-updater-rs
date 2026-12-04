@@ -12,7 +12,7 @@ use std::thread;
 
 pub struct TaxUpdaterApp {
     is_admin: bool,
-    manifest_url: String,
+    auto_started: bool,
     manifest: Option<Manifest>,
     htkk_info: InstalledToolInfo,
     itax_info: InstalledToolInfo,
@@ -30,15 +30,13 @@ impl TaxUpdaterApp {
         setup_vietnamese_fonts(&cc.egui_ctx);
 
         let (tx, rx) = mpsc::channel();
-        let htkk_info = detect_installed_tool(ToolKind::Htkk);
-        let itax_info = detect_installed_tool(ToolKind::ITaxViewer);
 
         let mut app = Self {
             is_admin,
-            manifest_url: DEFAULT_MANIFEST_URL.to_string(),
+            auto_started: false,
             manifest: None,
-            htkk_info,
-            itax_info,
+            htkk_info: InstalledToolInfo::default(),
+            itax_info: InstalledToolInfo::default(),
             logs: Vec::new(),
             busy: false,
             progress_stage: String::new(),
@@ -63,16 +61,6 @@ impl TaxUpdaterApp {
             app.push_log(
                 LogLevel::Warning,
                 "Ứng dụng chưa có quyền Administrator. Nên nâng quyền UAC trước khi cài đặt/cập nhật.",
-            );
-        }
-
-        // Tự động tải manifest nếu URL đã được cấu hình (không còn placeholder)
-        if !app.manifest_url.contains("<OWNER>") {
-            app.spawn_fetch_manifest();
-        } else {
-            app.push_log(
-                LogLevel::Warning,
-                "URL manifest đang dùng mẫu mặc định (<OWNER>/<REPO>). Vui lòng nhập URL Raw GitHub thực tế và nhấn 'Tải Manifest'.",
             );
         }
 
@@ -117,7 +105,10 @@ impl TaxUpdaterApp {
                             self.manifest = Some(m);
                         }
                         Err(e) => {
-                            self.push_log(LogLevel::Error, e);
+                            self.push_log(
+                                LogLevel::Warning,
+                                format!("Không thể tải manifest từ GitHub ({e}). Vẫn giữ kết quả quét cục bộ trên máy."),
+                            );
                         }
                     }
                 }
@@ -147,17 +138,57 @@ impl TaxUpdaterApp {
         }
     }
 
-    fn spawn_fetch_manifest(&mut self) {
+    fn spawn_startup_scan_and_manifest(&mut self) {
         if self.busy {
             return;
         }
         self.busy = true;
-        self.progress_stage = "Đang tải manifest.json...".to_string();
-        let url = self.manifest_url.clone();
+        self.progress_stage = "Đang quét phần mềm trên máy & kiểm tra cập nhật...".to_string();
         let tx = self.tx.clone();
 
         thread::spawn(move || {
-            let res = updater::fetch_manifest(&url, &tx);
+            let _ = tx.send(WorkerEvent::Log(
+                LogLevel::Info,
+                "Đang quét trạng thái HTKK và iTaxViewer trên máy...".to_string(),
+            ));
+
+            let htkk = detect_installed_tool(ToolKind::Htkk);
+            let itaxviewer = detect_installed_tool(ToolKind::ITaxViewer);
+
+            for (kind, info) in [
+                (ToolKind::Htkk, &htkk),
+                (ToolKind::ITaxViewer, &itaxviewer),
+            ] {
+                let name = kind.display_name();
+                if info.installed {
+                    let ver = info
+                        .version
+                        .as_deref()
+                        .map(|v| format!("v{v}"))
+                        .unwrap_or_else(|| "không rõ phiên bản".to_string());
+                    let source = info
+                        .detection_source
+                        .as_deref()
+                        .unwrap_or("Không rõ nguồn");
+                    let path = info
+                        .install_location
+                        .as_deref()
+                        .unwrap_or("Không rõ đường dẫn");
+                    let _ = tx.send(WorkerEvent::Log(
+                        LogLevel::Success,
+                        format!("[Quét hệ thống] {name} ({ver}) — Nguồn: {source} — Đường dẫn: {path}"),
+                    ));
+                } else {
+                    let _ = tx.send(WorkerEvent::Log(
+                        LogLevel::Info,
+                        format!("[Quét hệ thống] {name}: Không tìm thấy trong Registry hoặc thư mục cài đặt."),
+                    ));
+                }
+            }
+
+            let _ = tx.send(WorkerEvent::InstalledRefreshed { htkk, itaxviewer });
+
+            let res = updater::fetch_manifest(DEFAULT_MANIFEST_URL, &tx);
             let _ = tx.send(WorkerEvent::ManifestLoaded(res));
         });
     }
@@ -263,15 +294,51 @@ impl TaxUpdaterApp {
         });
     }
 
+    fn log_tool_detection(&mut self, kind: ToolKind, info: &InstalledToolInfo) {
+        let name = kind.display_name();
+        if info.installed {
+            let ver = info
+                .version
+                .as_deref()
+                .map(|v| format!("v{v}"))
+                .unwrap_or_else(|| "không rõ phiên bản".to_string());
+            let source = info
+                .detection_source
+                .as_deref()
+                .unwrap_or("Không rõ nguồn");
+            let path = info
+                .install_location
+                .as_deref()
+                .unwrap_or("Không rõ đường dẫn");
+            self.push_log(
+                LogLevel::Success,
+                format!("[Quét hệ thống] {name} ({ver}) — Nguồn: {source} — Đường dẫn: {path}"),
+            );
+        } else {
+            self.push_log(
+                LogLevel::Info,
+                format!("[Quét hệ thống] {name}: Không tìm thấy trong Registry hoặc thư mục cài đặt."),
+            );
+        }
+    }
+
     fn refresh_local_tools(&mut self) {
         self.htkk_info = detect_installed_tool(ToolKind::Htkk);
         self.itax_info = detect_installed_tool(ToolKind::ITaxViewer);
-        self.push_log(LogLevel::Info, "Đã quét lại trạng thái phần mềm trong hệ thống.");
+        self.push_log(LogLevel::Info, "Đã quét lại trạng thái phần mềm trong hệ thống:");
+        let htkk = self.htkk_info.clone();
+        let itax = self.itax_info.clone();
+        self.log_tool_detection(ToolKind::Htkk, &htkk);
+        self.log_tool_detection(ToolKind::ITaxViewer, &itax);
     }
 }
 
 impl eframe::App for TaxUpdaterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.auto_started {
+            self.auto_started = true;
+            self.spawn_startup_scan_and_manifest();
+        }
         self.drain_events(ctx);
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -317,34 +384,7 @@ impl eframe::App for TaxUpdaterApp {
                     });
             }
 
-            ui.add_space(8.0);
-
-            // Manifest URL bar
-            ui.horizontal(|ui| {
-                ui.label("Manifest URL:");
-                let resp = ui.add_enabled(
-                    !self.busy,
-                    egui::TextEdit::singleline(&mut self.manifest_url)
-                        .desired_width(ui.available_width() - 250.0),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.spawn_fetch_manifest();
-                }
-
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Tải Manifest"))
-                    .clicked()
-                {
-                    self.spawn_fetch_manifest();
-                }
-
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Quét lại máy"))
-                    .clicked()
-                {
-                    self.refresh_local_tools();
-                }
-            });
+            ui.add_space(6.0);
 
             // Self-update banner
             let self_update_version = self
@@ -403,7 +443,7 @@ impl eframe::App for TaxUpdaterApp {
 
             ui.add_space(8.0);
 
-            // Update All & Progress
+            // Update All & Quét lại máy & Progress
             ui.horizontal(|ui| {
                 let can_update_all = !self.busy && self.manifest.is_some();
                 if ui
@@ -411,6 +451,13 @@ impl eframe::App for TaxUpdaterApp {
                     .clicked()
                 {
                     self.spawn_update_all(htkk_remote, itax_remote);
+                }
+
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Quét lại máy"))
+                    .clicked()
+                {
+                    self.refresh_local_tools();
                 }
 
                 if self.busy {
@@ -486,10 +533,14 @@ impl TaxUpdaterApp {
         installed: &InstalledToolInfo,
         remote: Option<&ToolManifest>,
     ) {
+        let card_width = (ui.available_width() - 20.0).max(200.0);
         egui::Frame::group(ui.style())
             .inner_margin(10.0)
             .show(ui, |ui| {
-                ui.set_min_height(135.0);
+                ui.set_min_width(card_width);
+                ui.set_max_width(card_width);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.set_min_height(165.0);
                 ui.heading(kind.display_name());
                 ui.add_space(4.0);
 
@@ -501,14 +552,27 @@ impl TaxUpdaterApp {
                 };
                 ui.label(local_ver_str);
 
+                let render_small_wrapped = |ui: &mut egui::Ui, text: String| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).small())
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                };
+
                 if let Some(dn) = &installed.display_name {
-                    ui.small(format!("Tên đăng ký: {dn}"));
+                    render_small_wrapped(ui, format!("Tên đăng ký: {dn}"));
+                }
+                if let Some(src) = &installed.detection_source {
+                    render_small_wrapped(ui, format!("Nguồn: {src}"));
                 }
                 if let Some(loc) = &installed.install_location {
-                    ui.small(format!("Thư mục: {loc}"));
+                    render_small_wrapped(ui, format!("Thư mục: {loc}"));
                 }
                 if kind == ToolKind::Htkk {
-                    ui.small("Tự động sao lưu & khôi phục DataFiles tại C:\\HTKK_Backup\\");
+                    render_small_wrapped(
+                        ui,
+                        "Tự động sao lưu & khôi phục DataFiles tại C:\\HTKK_Backup\\".to_string(),
+                    );
                 }
 
                 ui.add_space(4.0);

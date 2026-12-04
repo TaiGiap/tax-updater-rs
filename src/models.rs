@@ -4,9 +4,9 @@ use std::cmp::Ordering;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// URL mặc định của file manifest.json trên GitHub (thay <OWNER>/<REPO> bằng repo thực tế của bạn).
+/// URL mặc định của file manifest.json trên GitHub.
 pub const DEFAULT_MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/<OWNER>/<REPO>/main/manifest.json";
+    "https://raw.githubusercontent.com/TaiGiap/tax-updater-rs/main/manifest.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -32,6 +32,8 @@ pub struct ToolManifest {
     pub installer_keyword: Option<String>,
     #[serde(default)]
     pub silent_args: Vec<String>,
+    #[serde(default)]
+    pub uninstall_silent_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -42,6 +44,7 @@ pub struct InstalledToolInfo {
     pub install_location: Option<String>,
     pub uninstall_string: Option<String>,
     pub quiet_uninstall_string: Option<String>,
+    pub detection_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
