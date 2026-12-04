@@ -1,0 +1,20 @@
+{
+  "app": {
+    "version": "1.0.0",
+    "download_url": "https://github.com/<OWNER>/<REPO>/releases/download/v1.0.0/tax_updater.exe",
+    "sha256": ""
+  },
+  "htkk": {
+    "version": "5.x.x",
+    "download_url": "https://example.com/path/to/HTKK_v5.x.x.zip",
+    "package_type": "zip",
+    "installer_keyword": "setup",
+    "silent_args": ["/SILENT"]
+  },
+  "itaxviewer": {
+    "version": "2.x.x",
+    "download_url": "https://example.com/path/to/iTaxViewer_2.x.x.exe",
+    "package_type": "exe",
+    "silent_args": []
+  }
+}
