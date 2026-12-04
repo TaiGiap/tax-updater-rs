@@ -4,16 +4,27 @@ use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+use winreg::enums::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+};
 use winreg::{HKEY, RegKey};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
 };
 
-const UNINSTALL_SUBKEYS: &[&str] = &[
-    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-];
+const UNINSTALL_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+const UNINSTALL_WOW64_SUBKEY: &str =
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+
+/// Các cặp `(subkey, access_flags, nhãn)` để tiến trình 32-bit (`i686`) đọc đủ cả view 32-bit và 64-bit
+/// trên Windows 64-bit, đồng thời vẫn hoạt động bình thường trên Windows 32-bit thuần.
+fn registry_scan_targets() -> [(&'static str, u32, &'static str); 3] {
+    [
+        (UNINSTALL_SUBKEY, KEY_READ | KEY_WOW64_32KEY, "32-bit"),
+        (UNINSTALL_SUBKEY, KEY_READ | KEY_WOW64_64KEY, "64-bit"),
+        (UNINSTALL_WOW64_SUBKEY, KEY_READ, "WOW6432Node"),
+    ]
+}
 
 fn normalize_name(s: &str) -> String {
     s.to_lowercase()
@@ -79,18 +90,26 @@ fn extract_dir_from_command(raw: &str) -> Option<String> {
 
 fn scan_hive(hive: HKEY, hive_label: &str, kind: ToolKind) -> Option<InstalledToolInfo> {
     let root = RegKey::predef(hive);
-    for subkey_path in UNINSTALL_SUBKEYS {
-        let Ok(uninstall_key) = root.open_subkey_with_flags(subkey_path, KEY_READ) else {
+    let mut seen_entries: Vec<String> = Vec::new();
+
+    for (subkey_path, flags, view_label) in registry_scan_targets() {
+        let Ok(uninstall_key) = root.open_subkey_with_flags(subkey_path, flags) else {
             continue;
         };
 
         for name in uninstall_key.enum_keys().flatten() {
-            let Ok(app_key) = uninstall_key.open_subkey_with_flags(&name, KEY_READ) else {
+            let Ok(app_key) = uninstall_key.open_subkey_with_flags(&name, flags) else {
                 continue;
             };
             let Some(display_name) = read_opt_string(&app_key, "DisplayName") else {
                 continue;
             };
+
+            let dedup_id = format!("{}\\{}", name.to_lowercase(), display_name.to_lowercase());
+            if seen_entries.contains(&dedup_id) {
+                continue;
+            }
+            seen_entries.push(dedup_id);
 
             if matches_tool(&display_name, kind) {
                 let uninstall_string = read_raw_string(&app_key, "UninstallString");
@@ -111,7 +130,9 @@ fn scan_hive(hive: HKEY, hive_label: &str, kind: ToolKind) -> Option<InstalledTo
                     });
 
                 let registry_version = read_opt_string(&app_key, "DisplayVersion");
-                let mut source = format!("Registry ({hive_label}\\{subkey_path}\\{name})");
+                let mut source = format!(
+                    "Registry ({hive_label}\\{subkey_path}\\{name} [{view_label}])"
+                );
 
                 let (version, ver_suffix) = resolve_version_with_priority(
                     install_location.as_deref().map(Path::new),
