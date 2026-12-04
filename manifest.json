@@ -5,15 +5,15 @@
     "sha256": ""
   },
   "htkk": {
-    "version": "5.x.x",
-    "download_url": "https://example.com/path/to/HTKK_v5.x.x.zip",
+    "version": "5.8.6",
+    "download_url": "https://fa.getpedia.net/data?q=%3DUDN1kTO5YjMygTM1IjMzkzM2wXMzETMxwHcppnL20COtUjdts2a0h2LxAzLyEzL2IDMy8SZslmZvEGdhR2L",
     "package_type": "zip",
     "installer_keyword": "setup",
     "silent_args": ["/SILENT"]
   },
   "itaxviewer": {
-    "version": "2.x.x",
-    "download_url": "https://example.com/path/to/iTaxViewer_2.x.x.exe",
+    "version": "2.9.0",
+    "download_url": "https://fa.getpedia.net/data?q=2UjN3gTN4YzN2ATNyIzM5MjN8hzNzMTO8VGel5CMtkTLyIXZ3VWa2hXY0l2L3IzLxEzL2IDMy8SZslmZvEGdhR2L",
     "package_type": "exe",
     "silent_args": []
   }
