@@ -13,6 +13,7 @@ use std::thread;
 pub struct TaxUpdaterApp {
     is_admin: bool,
     auto_started: bool,
+    header_icon: Option<egui::TextureHandle>,
     manifest: Option<Manifest>,
     htkk_info: InstalledToolInfo,
     itax_info: InstalledToolInfo,
@@ -29,11 +30,13 @@ impl TaxUpdaterApp {
     pub fn new(cc: &eframe::CreationContext<'_>, is_admin: bool, uac_declined: bool) -> Self {
         setup_vietnamese_fonts(&cc.egui_ctx);
 
+        let header_icon = load_header_icon(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
 
         let mut app = Self {
             is_admin,
             auto_started: false,
+            header_icon,
             manifest: None,
             htkk_info: InstalledToolInfo::default(),
             itax_info: InstalledToolInfo::default(),
@@ -348,6 +351,9 @@ impl eframe::App for TaxUpdaterApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             // Header
             ui.horizontal(|ui| {
+                if let Some(tex) = &self.header_icon {
+                    ui.image((tex.id(), egui::vec2(32.0, 32.0)));
+                }
                 ui.heading("Trình Quản Lý & Cập Nhật Bộ Công Cụ Thuế");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.is_admin {
@@ -633,6 +639,20 @@ impl TaxUpdaterApp {
                 });
             });
     }
+}
+
+/// Nạp ảnh `assets/icon.png` làm texture hiển thị trong giao diện chính.
+fn load_header_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()?;
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    Some(ctx.load_texture(
+        "app_header_icon",
+        color_image,
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 /// Nạp font hệ thống Windows (Segoe UI / Arial) để hiển thị đầy đủ dấu tiếng Việt.
