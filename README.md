@@ -4,7 +4,7 @@
 
 ## Tải phần mềm
 
-- **Tải bản mới nhất (v1.2.0):** [Tải tại trang Releases](https://github.com/TaiGiap/tax-updater-rs/releases/latest) — mở mục **Assets**, tải file `tax_updater-windows-x86.zip` và giải nén để lấy `tax_updater.exe`.
+- **Tải bản mới nhất (v1.2.1):** [Tải tại trang Releases](https://github.com/TaiGiap/tax-updater-rs/releases/latest) — mở mục **Assets**, tải file `tax_updater-windows-x86.zip` và giải nén để lấy `tax_updater.exe`.
 - **Xem tất cả các bản phát hành:** [Danh sách Releases](https://github.com/TaiGiap/tax-updater-rs/releases).
 
 ## Cách sử dụng (3 bước đơn giản)
