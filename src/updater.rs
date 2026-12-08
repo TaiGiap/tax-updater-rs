@@ -84,6 +84,26 @@ fn temp_work_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+pub fn is_likely_html_payload(chunk: &[u8]) -> bool {
+    let preview_len = chunk.len().min(512);
+    let text = String::from_utf8_lossy(&chunk[..preview_len]);
+    let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let lower = trimmed.to_lowercase();
+    lower.starts_with("<!doctype html") || lower.starts_with("<html")
+}
+
+fn format_html_download_error(url: &str, detail: &str) -> String {
+    if url.to_lowercase().contains("fshare.vn") {
+        format!(
+            "URL Fshare ({url}) trả về trang web HTML thay vì file cài đặt trực tiếp ({detail}). Vui lòng thay bằng link tải trực tiếp (direct link) trong manifest.json."
+        )
+    } else {
+        format!(
+            "Máy chủ trả về trang HTML thay vì file cài đặt ({detail}) cho URL: {url}. Vui lòng kiểm tra lại link tải trực tiếp."
+        )
+    }
+}
+
 pub fn download_file(
     url: &str,
     dest_path: &Path,
@@ -105,12 +125,26 @@ pub fn download_file(
         ));
     }
 
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let ct_lower = ct.to_lowercase();
+        if ct_lower.contains("text/html") || ct_lower.contains("application/xhtml") {
+            let msg = format_html_download_error(url, &format!("Content-Type: {ct}"));
+            send_log(tx, LogLevel::Error, &msg);
+            return Err(msg);
+        }
+    }
+
     let total = resp.content_length();
     let mut file =
         File::create(dest_path).map_err(|e| format!("Không thể tạo file {}: {e}", dest_path.display()))?;
 
     let mut buffer = [0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
+    let mut first_chunk = true;
     let mut last_report = Instant::now();
 
     let _ = tx.send(WorkerEvent::Progress {
@@ -125,6 +159,16 @@ pub fn download_file(
             .map_err(|e| format!("Lỗi đọc dữ liệu tải về: {e}"))?;
         if n == 0 {
             break;
+        }
+        if first_chunk {
+            first_chunk = false;
+            if is_likely_html_payload(&buffer[..n]) {
+                drop(file);
+                let _ = fs::remove_file(dest_path);
+                let msg = format_html_download_error(url, "nội dung bắt đầu bằng thẻ HTML");
+                send_log(tx, LogLevel::Error, &msg);
+                return Err(msg);
+            }
         }
         file.write_all(&buffer[..n])
             .map_err(|e| format!("Lỗi ghi file {}: {e}", dest_path.display()))?;
@@ -1509,5 +1553,13 @@ mod tests {
                 "{53B9335C-0849-4958-9E88-84E55F97929D}".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_is_likely_html_payload() {
+        assert!(is_likely_html_payload(b"<!DOCTYPE html><html>...</html>"));
+        assert!(is_likely_html_payload(b"  \r\n<html><head></head></html>"));
+        assert!(!is_likely_html_payload(b"PK\x03\x04\x14\x00\x00\x00"));
+        assert!(!is_likely_html_payload(b"MZ\x90\x00\x03\x00\x00\x00"));
     }
 }

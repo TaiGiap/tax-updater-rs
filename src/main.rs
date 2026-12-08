@@ -31,6 +31,10 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .unwrap_or_else(|_| eframe::egui::IconData::default()),
+            ))
             .with_inner_size([840.0, 620.0])
             .with_min_inner_size([680.0, 500.0]),
         ..Default::default()
