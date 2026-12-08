@@ -4,12 +4,12 @@
 
 ## Tải phần mềm
 
-- **Tải bản mới nhất (v1.0.0):** [Tải tại trang Releases](https://github.com/TaiGiap/tax-updater-rs/releases/latest) — mở mục **Assets** và tải file `tax_updater.exe`.
+- **Tải bản mới nhất (v1.0.0):** [Tải tại trang Releases](https://github.com/TaiGiap/tax-updater-rs/releases/latest) — mở mục **Assets**, tải file `tax_updater-windows-x86.zip` và giải nén để lấy `tax_updater.exe`.
 - **Xem tất cả các bản phát hành:** [Danh sách Releases](https://github.com/TaiGiap/tax-updater-rs/releases).
 
 ## Cách sử dụng (3 bước đơn giản)
 
-1. Tải file `tax_updater.exe` về máy tính.
+1. Tải file `tax_updater-windows-x86.zip` về máy tính và giải nén lấy `tax_updater.exe`.
 2. Nhấp chuột phải vào file `tax_updater.exe` và chọn **Run as administrator**.
 3. Đợi ứng dụng kiểm tra máy, sau đó bấm **Cập nhật / Cài lại** (hoặc **Cập nhật tất cả**) và chờ hoàn tất.
 
@@ -25,6 +25,6 @@
 
 ## Câu hỏi thường gặp
 
-- **Máy 32-bit và 64-bit có dùng chung được không?** Có, chỉ cần tải đúng file `tax_updater.exe` từ mục Releases.
+- **Máy 32-bit và 64-bit có dùng chung được không?** Có, chỉ cần tải file `tax_updater-windows-x86.zip` từ mục Releases và giải nén lấy `tax_updater.exe`.
 - **Tại sao cần chạy bằng Run as administrator?** Vì ứng dụng cần quyền quản trị của Windows để gỡ cài đặt và cài đặt phần mềm.
 - **Đang cài mà thấy lâu thì có bị treo không?** Chưa chắc đã treo; bộ cài của HTKK và iTaxViewer chạy ngầm mất một khoảng thời gian để giải nén và thiết lập trên máy.
