@@ -1,6 +1,6 @@
 [package]
 name = "tax_updater"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Trình quản lý & Cập nhật tự động bộ công cụ Thuế (HTKK & iTaxViewer)"
 
