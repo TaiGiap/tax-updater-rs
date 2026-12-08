@@ -88,6 +88,45 @@ fn extract_dir_from_command(raw: &str) -> Option<String> {
     }
 }
 
+fn is_stale_registry_entry(
+    install_location: Option<&str>,
+    uninstall_string: Option<&str>,
+    kind: ToolKind,
+) -> bool {
+    let has_main_exe = install_location
+        .map(Path::new)
+        .and_then(|p| find_main_executable(p, kind))
+        .is_some();
+    if has_main_exe {
+        return false;
+    }
+
+    // Nếu InstallLocation đã xác định và thư mục tồn tại nhưng không có file .exe chính,
+    // kiểm tra thêm xem UninstallString (nếu trỏ tới file .exe cục bộ) còn tồn tại không.
+    if let Some(unins) = uninstall_string {
+        let lower = unins.to_lowercase();
+        if lower.contains("msiexec") {
+            return false;
+        }
+        let exe_path = if let Some(rest) = unins.trim().strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            unins.split_whitespace().next().unwrap_or("")
+        };
+        if !exe_path.is_empty() && Path::new(exe_path).is_file() {
+            return false;
+        }
+        // Nếu UninstallString là .exe nhưng file không còn và file .exe chính cũng không còn -> mục Registry rác
+        if let Some(loc) = install_location {
+            if !loc.is_empty() {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 fn scan_hive(hive: HKEY, hive_label: &str, kind: ToolKind) -> Option<InstalledToolInfo> {
     let root = RegKey::predef(hive);
     let mut seen_entries: Vec<String> = Vec::new();
@@ -128,6 +167,14 @@ fn scan_hive(hive: HKEY, hive_label: &str, kind: ToolKind) -> Option<InstalledTo
                             .as_deref()
                             .and_then(extract_dir_from_command)
                     });
+
+                if is_stale_registry_entry(
+                    install_location.as_deref(),
+                    uninstall_string.as_deref(),
+                    kind,
+                ) {
+                    continue;
+                }
 
                 let registry_version = read_opt_string(&app_key, "DisplayVersion");
                 let mut source = format!(
@@ -204,6 +251,38 @@ fn find_matching_program_files_dir(kind: ToolKind) -> Option<PathBuf> {
     None
 }
 
+/// Kiểm tra một thư mục có thực sự chứa tệp thực thi chính (`HTKK.exe` / `iTaxViewer.exe`) hay chỉ là thư mục rác/còn sót.
+pub fn detect_tool_in_dir(dir: &Path, kind: ToolKind) -> Option<InstalledToolInfo> {
+    if !dir.is_dir() {
+        return None;
+    }
+    // Bắt buộc phải có tệp thực thi chính thì mới coi là đã cài đặt hợp lệ
+    find_main_executable(dir, kind)?;
+
+    let unins = dir.join("unins000.exe");
+    let uninstall_string = if unins.is_file() {
+        Some(format!("\"{}\"", unins.display()))
+    } else {
+        None
+    };
+    let dir_str = dir.to_string_lossy().to_string();
+    let (version, ver_suffix) = resolve_version_with_priority(Some(dir), None, kind);
+    let mut source = format!("Thư mục ({dir_str})");
+    if let Some(sfx) = ver_suffix {
+        source.push_str(&format!(" + {sfx}"));
+    }
+
+    Some(InstalledToolInfo {
+        installed: true,
+        display_name: Some(kind.display_name().to_string()),
+        version,
+        install_location: Some(dir_str),
+        uninstall_string,
+        quiet_uninstall_string: None,
+        detection_source: Some(source),
+    })
+}
+
 /// Quét Windows Registry (HKLM, WOW6432Node, HKCU) và thư mục cài đặt phổ biến để lấy thông tin HTKK / iTaxViewer.
 pub fn detect_installed_tool(kind: ToolKind) -> InstalledToolInfo {
     if let Some(info) = scan_hive(HKEY_LOCAL_MACHINE, "HKLM", kind)
@@ -213,28 +292,9 @@ pub fn detect_installed_tool(kind: ToolKind) -> InstalledToolInfo {
     }
 
     if let Some(dir) = find_matching_program_files_dir(kind) {
-        let unins = dir.join("unins000.exe");
-        let uninstall_string = if unins.is_file() {
-            Some(format!("\"{}\"", unins.display()))
-        } else {
-            None
-        };
-        let dir_str = dir.to_string_lossy().to_string();
-        let (version, ver_suffix) = resolve_version_with_priority(Some(&dir), None, kind);
-        let mut source = format!("Thư mục ({dir_str})");
-        if let Some(sfx) = ver_suffix {
-            source.push_str(&format!(" + {sfx}"));
+        if let Some(info) = detect_tool_in_dir(&dir, kind) {
+            return info;
         }
-
-        return InstalledToolInfo {
-            installed: true,
-            display_name: Some(kind.display_name().to_string()),
-            version,
-            install_location: Some(dir_str),
-            uninstall_string,
-            quiet_uninstall_string: None,
-            detection_source: Some(source),
-        };
     }
 
     InstalledToolInfo::default()
@@ -753,6 +813,31 @@ mod tests {
         );
         assert_eq!(ver2, Some("2.9.0".to_string()));
         assert_eq!(src2, None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_detect_tool_in_dir_requires_main_executable() {
+        let base = std::env::temp_dir().join("tax_updater_leftover_dir_test");
+        let _ = fs::remove_dir_all(&base);
+
+        // Thư mục còn sót lại sau gỡ cài đặt: chỉ có AutoUpdate\AppSchedulerCf.xml, không có HTKK.exe
+        let htkk_dir = base.join("HTKK");
+        fs::create_dir_all(htkk_dir.join("AutoUpdate")).unwrap();
+        fs::write(
+            htkk_dir.join("AutoUpdate").join("AppSchedulerCf.xml"),
+            "<Root><AppVersion>5.8.6</AppVersion></Root>",
+        )
+        .unwrap();
+
+        assert!(detect_tool_in_dir(&htkk_dir, ToolKind::Htkk).is_none());
+
+        // Khi có HTKK.exe hợp lệ -> nhận diện đã cài đặt kèm phiên bản từ XML
+        fs::write(htkk_dir.join("HTKK.exe"), b"dummy-exe").unwrap();
+        let detected = detect_tool_in_dir(&htkk_dir, ToolKind::Htkk).expect("should detect");
+        assert!(detected.installed);
+        assert_eq!(detected.version, Some("5.8.6".to_string()));
 
         let _ = fs::remove_dir_all(&base);
     }

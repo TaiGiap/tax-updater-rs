@@ -129,6 +129,7 @@ impl TaxUpdaterApp {
                         },
                         message,
                     );
+                    self.refresh_local_tools();
                 }
                 WorkerEvent::SelfUpdateRestarting => {
                     std::process::exit(0);
