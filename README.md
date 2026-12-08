@@ -1,29 +1,30 @@
 # Tax Updater
 
-Tiện ích desktop (Desktop) viết bằng Rust giúp tự động kiểm tra, gỡ cài đặt bản cũ, cài đặt phiên bản mới và đồng bộ dữ liệu cho **HTKK** cùng **iTaxViewer** trên Windows dựa trên tệp cấu hình `manifest.json` lưu trên GitHub.
+Ứng dụng nhỏ gọn trên Windows giúp tự động kiểm tra, gỡ bản cũ, cài bản mới và giữ lại dữ liệu cho **HTKK** và **iTaxViewer** chỉ với vài thao tác bấm chuột.
+
+## Tải phần mềm
+
+- **Tải bản mới nhất (v1.0.0):** [Tải tại trang Releases](https://github.com/TaiGiap/tax-updater-rs/releases/latest) — mở mục **Assets** và tải file `tax_updater.exe`.
+- **Xem tất cả các bản phát hành:** [Danh sách Releases](https://github.com/TaiGiap/tax-updater-rs/releases).
+
+## Cách sử dụng (3 bước đơn giản)
+
+1. Tải file `tax_updater.exe` về máy tính.
+2. Nhấp chuột phải vào file `tax_updater.exe` và chọn **Run as administrator**.
+3. Đợi ứng dụng kiểm tra máy, sau đó bấm **Cập nhật / Cài lại** (hoặc **Cập nhật tất cả**) và chờ hoàn tất.
+
+> Lưu ý: Với **HTKK**, ứng dụng sẽ tự lưu lại dữ liệu tờ khai (`DataFiles`) trước khi cài lại và khôi phục sau khi cài xong. Quá trình cài đặt ngầm có thể mất vài phút tùy cấu hình máy, bạn hãy đợi đến khi có thông báo hoàn tất.
 
 ## Tính năng chính
 
-- **Quét trạng thái hệ thống:** Kiểm tra thông tin cài đặt hiện tại qua Windows Registry (hỗ trợ cả nhánh 32-bit, 64-bit và `WOW6432Node`) kết hợp kiểm tra thư mục cài đặt và tệp cấu hình/XML liên quan, đồng thời tự làm mới trạng thái sau khi hoàn tất thao tác.
-- **Tải và giải nén gói cài đặt:** Tải gói cập nhật từ nguồn khai báo trong `manifest.json`, tự động tìm tệp thực thi/cài đặt bên trong gói `.zip` (hỗ trợ duyệt đệ quy nếu cần).
-- **Sao lưu và khôi phục dữ liệu HTKK:** Tự động sao lưu thư mục `DataFiles` của HTKK trước khi cập nhật/gỡ cài đặt và khôi phục lại sau khi cài đặt hoàn tất.
-- **Gỡ và cài đặt im lặng:** Thực thi tiến trình gỡ cài đặt và cài đặt ở chế độ im lặng (`msiexec` / tham số silent phù hợp từng bộ cài) với quyền quản trị phù hợp.
-- **Giao diện trực quan và nhật ký:** Theo dõi tiến trình cập nhật từng công cụ hoặc toàn bộ danh sách, xem nhật ký thao tác trực tiếp trên giao diện.
+- Tự nhận biết phiên bản **HTKK** và **iTaxViewer** đang có trên máy.
+- Tự tải bộ cài mới nhất và cài đặt gọn gàng, hạn chế thao tác thủ công.
+- Tự sao lưu và khôi phục dữ liệu **HTKK** để tránh thất lạc.
+- Tự cập nhật lại trạng thái ngay sau khi cài đặt hoặc gỡ cài đặt xong.
+- Có khung nhật ký hiển thị từng bước đang chạy để dễ theo dõi.
 
-## Cấu trúc mã nguồn tham chiếu
+## Câu hỏi thường gặp
 
-- `Cargo.toml`: Khai báo metadata package (`name = "tax_updater"`) và các crate phụ thuộc.
-- `src/models.rs`: Định nghĩa cấu trúc dữ liệu `manifest.json`, trạng thái công cụ và sự kiện tiến trình.
-- `src/registry.rs`: Logic quét Registry, kiểm tra tính hợp lệ của bản cài đặt và phát hiện phiên bản cục bộ.
-- `src/updater.rs`: Quy trình tải gói, giải nén, sao lưu/khôi phục dữ liệu, gỡ và cài đặt.
-- `src/gui.rs`: Giao diện người dùng và điều phối luồng tác vụ nền.
-- `.github/workflows/build-release.yml`: Quy trình CI/CD tự động kiểm thử và đóng gói bản phát hành trên GitHub Actions.
-
-## Xây dựng và kiểm thử cục bộ
-
-Yêu cầu môi trường Rust (`cargo`, `rustc`) và bộ công cụ build phù hợp trên Windows.
-
-```bash
-cargo test
-cargo build --release
-```
+- **Máy 32-bit và 64-bit có dùng chung được không?** Có, chỉ cần tải đúng file `tax_updater.exe` từ mục Releases.
+- **Tại sao cần chạy bằng Run as administrator?** Vì ứng dụng cần quyền quản trị của Windows để gỡ cài đặt và cài đặt phần mềm.
+- **Đang cài mà thấy lâu thì có bị treo không?** Chưa chắc đã treo; bộ cài của HTKK và iTaxViewer chạy ngầm mất một khoảng thời gian để giải nén và thiết lập trên máy.
