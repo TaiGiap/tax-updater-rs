@@ -28,6 +28,7 @@ pub struct ToolManifest {
     pub version: String,
     pub download_url: String,
     pub package_type: String,
+    pub sha256: String,
     #[serde(default)]
     pub installer_keyword: Option<String>,
     #[serde(default)]
@@ -88,6 +89,15 @@ impl LogEntry {
 }
 
 #[derive(Debug, Clone)]
+pub enum PendingHtkkAction {
+    InstallOrUpdate {
+        htkk: ToolManifest,
+        itaxviewer_after: Option<ToolManifest>,
+    },
+    Uninstall(InstalledToolInfo),
+}
+
+#[derive(Debug, Clone)]
 pub enum WorkerEvent {
     Log(LogLevel, String),
     Progress {
@@ -99,6 +109,10 @@ pub enum WorkerEvent {
     InstalledRefreshed {
         htkk: InstalledToolInfo,
         itaxviewer: InstalledToolInfo,
+    },
+    HtkkDataFilesMissing {
+        action: PendingHtkkAction,
+        checked_paths: String,
     },
     TaskFinished {
         success: bool,
@@ -165,6 +179,7 @@ mod tests {
             "version": "5.2.6",
             "download_url": "https://example.com/HTKK_v5.2.6.zip",
             "package_type": "zip",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "installer_keyword": "setup",
             "silent_args": ["/SILENT"]
           },
@@ -172,6 +187,7 @@ mod tests {
             "version": "2.4.1",
             "download_url": "https://example.com/iTaxViewer_2.4.1.exe",
             "package_type": "exe",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "silent_args": []
           }
         }"#;

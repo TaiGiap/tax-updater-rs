@@ -205,14 +205,10 @@ pub fn download_file(
     Ok(())
 }
 
-pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
-    let expected = expected_hex.trim().to_lowercase();
-    if expected.is_empty() {
-        return Ok(());
-    }
-
+/// Tính mã băm SHA-256 dạng chuỗi hex chữ thường cho tệp.
+pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
     let mut file =
-        File::open(path).map_err(|e| format!("Không thể mở file để kiểm tra SHA-256: {e}"))?;
+        File::open(path).map_err(|e| format!("Không thể mở file để tính SHA-256: {e}"))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -224,8 +220,48 @@ pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
         }
         hasher.update(&buf[..n]);
     }
-    let actual = hex::encode(hasher.finalize());
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Bắt buộc xác minh SHA-256 của bộ cài; nếu thiếu/sai định dạng/không khớp sẽ xóa file tạm và trả về lỗi.
+pub fn verify_sha256_required(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let expected = expected_hex.trim().to_lowercase();
+    if !is_valid_sha256_hex(&expected) {
+        let _ = fs::remove_file(path);
+        return Err(
+            "Lỗi bảo mật: Mã SHA-256 của bộ cài bị thiếu hoặc không đúng định dạng 64 ký tự hex trong manifest."
+                .to_string(),
+        );
+    }
+
+    let actual = compute_file_sha256(path)?;
     if actual != expected {
+        let _ = fs::remove_file(path);
+        return Err(format!(
+            "Lỗi bảo mật: Mã SHA-256 của bộ cài không khớp! Mong đợi: {expected}, thực tế: {actual}"
+        ));
+    }
+    Ok(())
+}
+
+pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let expected = expected_hex.trim().to_lowercase();
+    if expected.is_empty() {
+        return Ok(());
+    }
+    if !is_valid_sha256_hex(&expected) {
+        let _ = fs::remove_file(path);
+        return Err("Lỗi bảo mật: Mã SHA-256 trong manifest không đúng định dạng 64 ký tự hex.".to_string());
+    }
+
+    let actual = compute_file_sha256(path)?;
+    if actual != expected {
+        let _ = fs::remove_file(path);
         return Err(format!(
             "SHA-256 không khớp! Mong đợi: {expected}, thực tế: {actual}"
         ));
@@ -730,6 +766,7 @@ fn opt_log(tx: Option<&Sender<WorkerEvent>>, level: LogLevel, msg: impl Into<Str
 }
 
 /// Tính tổng số file và tổng dung lượng (bytes) trong thư mục (đệ quy).
+#[cfg(test)]
 pub fn dir_stats(dir: &Path) -> Result<(u64, u64), String> {
     if !dir.is_dir() {
         return Err(format!("Thư mục không tồn tại: {}", dir.display()));
@@ -787,14 +824,68 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Sao lưu thư mục `DataFiles` sang `backup_root\DataFiles_YYYYMMDD_HHMMSS` và đối chiếu số file + dung lượng.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFileRecord {
+    pub relative_path: PathBuf,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolOpError {
+    MissingHtkkDataFiles { checked_paths: String },
+    Failed(String),
+}
+
+impl std::fmt::Display for ToolOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ToolOpError::MissingHtkkDataFiles { checked_paths } => write!(
+                f,
+                "Phát hiện HTKK đang cài đặt nhưng không tìm thấy thư mục DataFiles (đã kiểm tra: {checked_paths})."
+            ),
+            ToolOpError::Failed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+/// Thu thập danh sách chi tiết từng tệp (đường dẫn tương đối, kích thước, SHA-256) trong thư mục.
+pub fn collect_file_manifest(dir: &Path) -> Result<Vec<BackupFileRecord>, String> {
+    if !dir.is_dir() {
+        return Err(format!("Thư mục không tồn tại: {}", dir.display()));
+    }
+    let mut records = Vec::new();
+    for entry in WalkDir::new(dir) {
+        let entry = entry.map_err(|e| format!("Lỗi duyệt thư mục {}: {e}", dir.display()))?;
+        if entry.file_type().is_file() {
+            let rel = entry
+                .path()
+                .strip_prefix(dir)
+                .map_err(|e| format!("Lỗi tính đường dẫn tương đối: {e}"))?
+                .to_path_buf();
+            let meta = entry
+                .metadata()
+                .map_err(|e| format!("Lỗi đọc thông tin file {}: {e}", entry.path().display()))?;
+            let sha256 = compute_file_sha256(entry.path())?;
+            records.push(BackupFileRecord {
+                relative_path: rel,
+                size_bytes: meta.len(),
+                sha256,
+            });
+        }
+    }
+    records.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(records)
+}
+
+/// Sao lưu thư mục `DataFiles` sang `backup_root\DataFiles_YYYYMMDD_HHMMSS` và đối chiếu từng tệp (kích thước + SHA-256).
 pub fn backup_datafiles_to_root(
     src_dir: &Path,
     backup_root: &Path,
     tx: Option<&Sender<WorkerEvent>>,
 ) -> Result<Option<PathBuf>, String> {
-    let (src_files, src_bytes) = dir_stats(src_dir)?;
-    if src_files == 0 {
+    let src_records = collect_file_manifest(src_dir)?;
+    if src_records.is_empty() {
         opt_log(
             tx,
             LogLevel::Info,
@@ -805,6 +896,9 @@ pub fn backup_datafiles_to_root(
         );
         return Ok(None);
     }
+
+    let src_files = src_records.len() as u64;
+    let src_bytes: u64 = src_records.iter().map(|r| r.size_bytes).sum();
 
     let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
     let mut backup_dir = backup_root.join(format!("DataFiles_{stamp}"));
@@ -825,18 +919,36 @@ pub fn backup_datafiles_to_root(
 
     copy_dir_recursive(src_dir, &backup_dir)?;
 
-    let (dst_files, dst_bytes) = dir_stats(&backup_dir)?;
-    if dst_files != src_files || dst_bytes != src_bytes {
-        return Err(format!(
-            "CHỐT CHẶN AN TOÀN: Đối chiếu sao lưu DataFiles không khớp! Gốc: {src_files} file ({src_bytes} bytes), Bản sao lưu: {dst_files} file ({dst_bytes} bytes). Dừng thao tác để bảo vệ dữ liệu HTKK."
-        ));
+    // Đối chiếu từng tệp sau khi sao lưu (đường dẫn tương đối, kích thước và SHA-256)
+    for rec in &src_records {
+        let dst_file = backup_dir.join(&rec.relative_path);
+        if !dst_file.is_file() {
+            return Err(format!(
+                "CHỐT CHẶN AN TOÀN: Thiếu tệp trong bản sao lưu DataFiles: {}. Dừng thao tác để bảo vệ dữ liệu HTKK.",
+                rec.relative_path.display()
+            ));
+        }
+        let dst_size = fs::metadata(&dst_file)
+            .map_err(|e| format!("Lỗi đọc thông tin tệp sao lưu {}: {e}", dst_file.display()))?
+            .len();
+        let dst_hash = compute_file_sha256(&dst_file)?;
+        if dst_size != rec.size_bytes || dst_hash != rec.sha256 {
+            return Err(format!(
+                "CHỐT CHẶN AN TOÀN: Tệp sao lưu {} bị sai lệch kích thước/SHA-256! Gốc: {} bytes ({}), Sao lưu: {} bytes ({}). Dừng thao tác.",
+                rec.relative_path.display(),
+                rec.size_bytes,
+                rec.sha256,
+                dst_size,
+                dst_hash
+            ));
+        }
     }
 
     opt_log(
         tx,
         LogLevel::Success,
         format!(
-            "Sao lưu & đối chiếu DataFiles thành công: {dst_files} file ({dst_bytes} bytes) tại {}",
+            "Sao lưu & đối chiếu SHA-256 từng tệp DataFiles thành công: {src_files} file ({src_bytes} bytes) tại {}",
             backup_dir.display()
         ),
     );
@@ -861,49 +973,77 @@ pub fn find_latest_backup_dir(backup_root: &Path) -> Option<PathBuf> {
     dirs.pop()
 }
 
-/// Khôi phục `DataFiles` từ bản sao lưu nếu thư mục đích trống hoặc thiếu dữ liệu, vẫn giữ nguyên bản sao lưu.
+/// Khôi phục từng tệp trong `DataFiles` từ bản sao lưu (chỉ chép bù các tệp bị thiếu/lệch kích thước hoặc SHA-256,
+/// giữ nguyên tệp cấu hình mới hợp lệ và giữ nguyên bản sao lưu).
 pub fn restore_datafiles_from_backup(
     backup_dir: &Path,
     target_dir: &Path,
     tx: Option<&Sender<WorkerEvent>>,
 ) -> Result<bool, String> {
-    let (bak_files, bak_bytes) = dir_stats(backup_dir)?;
-    if bak_files == 0 {
+    let bak_records = collect_file_manifest(backup_dir)?;
+    if bak_records.is_empty() {
         return Ok(false);
     }
 
-    let (cur_files, cur_bytes) = if target_dir.is_dir() {
-        dir_stats(target_dir)?
-    } else {
-        (0, 0)
-    };
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Không thể tạo thư mục đích {}: {e}", target_dir.display()))?;
 
-    if cur_files < bak_files || cur_bytes < bak_bytes {
-        opt_log(
-            tx,
-            LogLevel::Info,
-            format!(
-                "DataFiles sau cài đặt ({cur_files} file, {cur_bytes} bytes) thiếu dữ liệu so với bản sao lưu ({bak_files} file, {bak_bytes} bytes). Đang khôi phục từ {} -> {}...",
-                backup_dir.display(),
-                target_dir.display()
-            ),
-        );
+    let checked_count = bak_records.len();
+    let mut restored_count: usize = 0;
 
-        copy_dir_recursive(backup_dir, target_dir)?;
+    for rec in &bak_records {
+        let target_file = target_dir.join(&rec.relative_path);
+        let needs_restore = if !target_file.is_file() {
+            true
+        } else {
+            let size_ok = fs::metadata(&target_file)
+                .map(|m| m.len() == rec.size_bytes)
+                .unwrap_or(false);
+            if !size_ok {
+                true
+            } else {
+                compute_file_sha256(&target_file)
+                    .map(|h| h != rec.sha256)
+                    .unwrap_or(true)
+            }
+        };
 
-        let (after_files, after_bytes) = dir_stats(target_dir)?;
-        if after_files < bak_files || after_bytes < bak_bytes {
-            return Err(format!(
-                "Khôi phục DataFiles chưa đầy đủ! Đích: {after_files} file ({after_bytes} bytes), Sao lưu: {bak_files} file ({bak_bytes} bytes). Bản sao lưu vẫn được giữ nguyên tại {}.",
-                backup_dir.display()
-            ));
+        if needs_restore {
+            if let Some(parent) = target_file.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Không thể tạo thư mục {}: {e}", parent.display()))?;
+            }
+            let src_file = backup_dir.join(&rec.relative_path);
+            fs::copy(&src_file, &target_file).map_err(|e| {
+                format!(
+                    "Lỗi khôi phục tệp {} -> {}: {e}",
+                    src_file.display(),
+                    target_file.display()
+                )
+            })?;
+
+            let restored_size = fs::metadata(&target_file)
+                .map_err(|e| format!("Lỗi đọc tệp sau khôi phục {}: {e}", target_file.display()))?
+                .len();
+            let restored_hash = compute_file_sha256(&target_file)?;
+            if restored_size != rec.size_bytes || restored_hash != rec.sha256 {
+                return Err(format!(
+                    "Xác minh SHA-256 sau khôi phục thất bại cho tệp {}! Bản sao lưu vẫn được giữ nguyên tại {}.",
+                    rec.relative_path.display(),
+                    backup_dir.display()
+                ));
+            }
+            restored_count += 1;
         }
+    }
 
+    if restored_count > 0 {
         opt_log(
             tx,
             LogLevel::Success,
             format!(
-                "Đã khôi phục DataFiles thành công ({after_files} file, {after_bytes} bytes). Bản sao lưu vẫn được giữ lại tại {}.",
+                "Đã kiểm tra {checked_count} tệp, chép bù/khôi phục {restored_count} tệp vào {} (đã xác minh SHA-256). Bản sao lưu vẫn được giữ lại tại {}.",
+                target_dir.display(),
                 backup_dir.display()
             ),
         );
@@ -913,7 +1053,7 @@ pub fn restore_datafiles_from_backup(
             tx,
             LogLevel::Info,
             format!(
-                "Thư mục DataFiles mới đã có đầy đủ dữ liệu ({cur_files} file, {cur_bytes} bytes). Bản sao lưu vẫn được giữ tại {}.",
+                "Đã kiểm tra {checked_count} tệp trong DataFiles đích, toàn bộ khớp SHA-256 với bản sao lưu. Bản sao lưu vẫn được giữ tại {}.",
                 backup_dir.display()
             ),
         );
@@ -921,10 +1061,48 @@ pub fn restore_datafiles_from_backup(
     }
 }
 
-fn backup_htkk_datafiles(
+fn handle_missing_htkk_datafiles(
+    installed: bool,
+    allow_skip_backup: bool,
+    checked_list: &str,
+    tx: Option<&Sender<WorkerEvent>>,
+) -> Result<Option<PathBuf>, ToolOpError> {
+    if installed && !allow_skip_backup {
+        opt_log(
+            tx,
+            LogLevel::Warning,
+            format!(
+                "CẢNH BÁO: Phát hiện HTKK đang cài đặt nhưng không tìm thấy thư mục DataFiles (đã kiểm tra: {checked_list}). Chờ người dùng xác nhận trước khi tiếp tục."
+            ),
+        );
+        return Err(ToolOpError::MissingHtkkDataFiles {
+            checked_paths: checked_list.to_string(),
+        });
+    }
+
+    if installed && allow_skip_backup {
+        opt_log(
+            tx,
+            LogLevel::Warning,
+            format!(
+                "Người dùng đã xác nhận bỏ qua sao lưu DataFiles (đã kiểm tra: {checked_list}). Tiếp tục thao tác..."
+            ),
+        );
+    } else {
+        opt_log(
+            tx,
+            LogLevel::Info,
+            "HTKK chưa cài đặt trên máy, bỏ qua bước sao lưu DataFiles.",
+        );
+    }
+    Ok(None)
+}
+
+fn backup_htkk_datafiles_checked(
     info: &InstalledToolInfo,
+    allow_skip_backup: bool,
     tx: &Sender<WorkerEvent>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, ToolOpError> {
     let (found, checked) = find_htkk_datafiles_dir_with_checked(Some(info));
     let Some(src_dir) = found else {
         let checked_list = checked
@@ -932,17 +1110,16 @@ fn backup_htkk_datafiles(
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join("; ");
-        send_log(
-            tx,
-            LogLevel::Info,
-            format!(
-                "Không tìm thấy thư mục DataFiles của HTKK trên máy (đã kiểm tra: {checked_list}), bỏ qua bước sao lưu."
-            ),
+        return handle_missing_htkk_datafiles(
+            info.installed,
+            allow_skip_backup,
+            &checked_list,
+            Some(tx),
         );
-        return Ok(None);
     };
 
     backup_datafiles_to_root(&src_dir, Path::new(HTKK_BACKUP_ROOT), Some(tx))
+        .map_err(ToolOpError::Failed)
 }
 
 fn close_tool_processes(kind: ToolKind, tx: &Sender<WorkerEvent>) {
@@ -1299,11 +1476,12 @@ pub fn sync_htkk_app_scheduler_version(
     Ok(true)
 }
 
-pub fn install_or_update_tool(
+pub fn install_or_update_tool_with_options(
     kind: ToolKind,
     tool: &ToolManifest,
+    allow_skip_backup: bool,
     tx: &Sender<WorkerEvent>,
-) -> Result<(), String> {
+) -> Result<(), ToolOpError> {
     let name = kind.display_name();
     send_log(
         tx,
@@ -1315,11 +1493,11 @@ pub fn install_or_update_tool(
     let mut htkk_backup_dir: Option<PathBuf> = None;
 
     if kind == ToolKind::Htkk {
-        // CHỐT CHẶN AN TOÀN: Phải sao lưu & đối chiếu thành công trước khi làm bất kỳ thao tác gỡ/cài nào.
-        htkk_backup_dir = backup_htkk_datafiles(&old_info, tx)?;
+        // CHỐT CHẶN AN TOÀN: Nếu HTKK đang cài trên máy nhưng không thấy DataFiles -> chặn chờ xác nhận
+        htkk_backup_dir = backup_htkk_datafiles_checked(&old_info, allow_skip_backup, tx)?;
     }
 
-    let work_dir = temp_work_dir()?;
+    let work_dir = temp_work_dir().map_err(ToolOpError::Failed)?;
     let pkg_type = tool.package_type.trim().to_lowercase();
     let stage = format!("Đang tải {name} v{}", tool.version);
 
@@ -1335,9 +1513,17 @@ pub fn install_or_update_tool(
     };
 
     let downloaded_path = work_dir.join(format!("{name}_{}.{download_ext}", tool.version));
-    download_file(&tool.download_url, &downloaded_path, &stage, tx)?;
+    download_file(&tool.download_url, &downloaded_path, &stage, tx)
+        .map_err(ToolOpError::Failed)?;
 
-    let detected_archive = detect_archive_format(&downloaded_path)?;
+    send_log(tx, LogLevel::Info, format!("Đang xác minh SHA-256 cho {name}..."));
+    verify_sha256_required(&downloaded_path, &tool.sha256).map_err(|e| {
+        send_log(tx, LogLevel::Error, &e);
+        ToolOpError::Failed(e)
+    })?;
+    send_log(tx, LogLevel::Success, format!("SHA-256 của {name} hợp lệ."));
+
+    let detected_archive = detect_archive_format(&downloaded_path).map_err(ToolOpError::Failed)?;
     let installer_path = if let Some(fmt) = detected_archive {
         send_log(
             tx,
@@ -1346,9 +1532,10 @@ pub fn install_or_update_tool(
         );
         let extract_dir = work_dir.join(format!("{name}_extracted"));
         match fmt {
-            ArchiveFormat::Zip => extract_zip(&downloaded_path, &extract_dir, tx)?,
+            ArchiveFormat::Zip => extract_zip(&downloaded_path, &extract_dir, tx)
+                .map_err(ToolOpError::Failed)?,
             ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
-                extract_rar(&downloaded_path, &extract_dir, tx)?
+                extract_rar(&downloaded_path, &extract_dir, tx).map_err(ToolOpError::Failed)?
             }
         }
 
@@ -1358,10 +1545,10 @@ pub fn install_or_update_tool(
             Some(name),
         )
         .ok_or_else(|| {
-            format!(
+            ToolOpError::Failed(format!(
                 "Không tìm thấy file cài đặt (.exe/.msi) trong gói {} của {name}.",
                 fmt.label()
-            )
+            ))
         })?;
         send_log(
             tx,
@@ -1370,10 +1557,10 @@ pub fn install_or_update_tool(
         );
         found
     } else if matches!(pkg_type.as_str(), "zip" | "rar") {
-        return Err(format!(
+        return Err(ToolOpError::Failed(format!(
             "Tệp tải về cho {name} không có chữ ký định dạng nén ZIP/RAR hợp lệ ({}).",
             downloaded_path.display()
-        ));
+        )));
     } else {
         downloaded_path
     };
@@ -1386,7 +1573,8 @@ pub fn install_or_update_tool(
             total: Some(1),
             stage: format!("Đang gỡ {name} phiên bản cũ..."),
         });
-        run_uninstall_command(kind, &old_info, true, &tool.uninstall_silent_args, tx)?;
+        run_uninstall_command(kind, &old_info, true, &tool.uninstall_silent_args, tx)
+            .map_err(ToolOpError::Failed)?;
     } else {
         close_tool_processes(kind, tx);
     }
@@ -1397,7 +1585,8 @@ pub fn install_or_update_tool(
         stage: format!("Đang cài đặt {name}..."),
     });
 
-    run_installer(kind, &tool.version, &installer_path, &tool.silent_args, tx)?;
+    run_installer(kind, &tool.version, &installer_path, &tool.silent_args, tx)
+        .map_err(ToolOpError::Failed)?;
 
     if kind == ToolKind::Htkk {
         let htkk_pre = detect_installed_tool(ToolKind::Htkk);
@@ -1405,7 +1594,8 @@ pub fn install_or_update_tool(
             .or_else(|| find_latest_backup_dir(Path::new(HTKK_BACKUP_ROOT)));
         if let Some(bak_dir) = restore_src {
             let target_dir = resolve_htkk_target_datafiles_dir(Some(&htkk_pre));
-            restore_datafiles_from_backup(&bak_dir, &target_dir, Some(tx))?;
+            restore_datafiles_from_backup(&bak_dir, &target_dir, Some(tx))
+                .map_err(ToolOpError::Failed)?;
         }
 
         let install_dir = htkk_pre
@@ -1431,23 +1621,80 @@ pub fn install_or_update_tool(
     Ok(())
 }
 
-pub fn uninstall_tool(
+#[allow(dead_code)]
+pub fn install_or_update_tool(
     kind: ToolKind,
-    info: &InstalledToolInfo,
+    tool: &ToolManifest,
     tx: &Sender<WorkerEvent>,
 ) -> Result<(), String> {
+    install_or_update_tool_with_options(kind, tool, false, tx).map_err(|e| e.to_string())
+}
+
+pub fn uninstall_tool_with_options(
+    kind: ToolKind,
+    info: &InstalledToolInfo,
+    allow_skip_backup: bool,
+    tx: &Sender<WorkerEvent>,
+) -> Result<(), ToolOpError> {
     if kind == ToolKind::Htkk {
         // CHỐT CHẶN AN TOÀN: Backup & đối chiếu trước khi gỡ HTKK
-        let _ = backup_htkk_datafiles(info, tx)?;
+        let _ = backup_htkk_datafiles_checked(info, allow_skip_backup, tx)?;
     }
 
-    run_uninstall_command(kind, info, true, &[], tx)?;
+    run_uninstall_command(kind, info, true, &[], tx).map_err(ToolOpError::Failed)?;
 
     let htkk = detect_installed_tool(ToolKind::Htkk);
     let itaxviewer = detect_installed_tool(ToolKind::ITaxViewer);
     let _ = tx.send(WorkerEvent::InstalledRefreshed { htkk, itaxviewer });
 
     Ok(())
+}
+
+#[allow(dead_code)]
+pub fn uninstall_tool(
+    kind: ToolKind,
+    info: &InstalledToolInfo,
+    tx: &Sender<WorkerEvent>,
+) -> Result<(), String> {
+    uninstall_tool_with_options(kind, info, false, tx).map_err(|e| e.to_string())
+}
+
+/// Giải nén gói `.zip` tự cập nhật và tìm tệp `tax_updater.exe` bên trong.
+pub fn extract_self_update_exe_from_zip(
+    zip_path: &Path,
+    extract_dir: &Path,
+    tx: &Sender<WorkerEvent>,
+) -> Result<PathBuf, String> {
+    extract_zip(zip_path, extract_dir, tx)?;
+
+    let mut fallback_exe: Option<PathBuf> = None;
+    for entry in WalkDir::new(extract_dir).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.eq_ignore_ascii_case("tax_updater.exe") {
+                return Ok(path.to_path_buf());
+            }
+            if fallback_exe.is_none()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false)
+            {
+                fallback_exe = Some(path.to_path_buf());
+            }
+        }
+    }
+
+    fallback_exe.ok_or_else(|| {
+        format!(
+            "Không tìm thấy tệp tax_updater.exe trong gói tự cập nhật {}.",
+            zip_path.display()
+        )
+    })
 }
 
 pub fn perform_self_update(app: &AppManifest, tx: &Sender<WorkerEvent>) -> Result<(), String> {
@@ -1458,19 +1705,42 @@ pub fn perform_self_update(app: &AppManifest, tx: &Sender<WorkerEvent>) -> Resul
     );
 
     let work_dir = temp_work_dir()?;
-    let new_exe = work_dir.join("tax_updater_new.exe");
+    let is_zip_url = app.download_url.to_lowercase().ends_with(".zip");
+    let downloaded_path = work_dir.join(if is_zip_url {
+        "tax_updater_download.zip"
+    } else {
+        "tax_updater_download.exe"
+    });
+
     download_file(
         &app.download_url,
-        &new_exe,
+        &downloaded_path,
         &format!("Đang tải Tax Updater v{}", app.version),
         tx,
     )?;
 
     if !app.sha256.trim().is_empty() {
         send_log(tx, LogLevel::Info, "Đang kiểm tra mã băm SHA-256...");
-        verify_sha256(&new_exe, &app.sha256)?;
+        verify_sha256(&downloaded_path, &app.sha256)?;
         send_log(tx, LogLevel::Success, "SHA-256 hợp lệ.");
     }
+
+    let is_zip_payload = is_zip_url
+        || detect_archive_format(&downloaded_path)? == Some(ArchiveFormat::Zip);
+
+    let new_exe = if is_zip_payload {
+        send_log(
+            tx,
+            LogLevel::Info,
+            "Phát hiện gói tự cập nhật dạng ZIP, đang giải nén lấy tax_updater.exe...",
+        );
+        let extract_dir = work_dir.join("self_update_extracted");
+        let exe = extract_self_update_exe_from_zip(&downloaded_path, &extract_dir, tx)?;
+        let _ = fs::remove_file(&downloaded_path);
+        exe
+    } else {
+        downloaded_path
+    };
 
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Không thể xác định đường dẫn file chạy hiện tại: {e}"))?;
@@ -1824,6 +2094,140 @@ mod tests {
         let extracted_msi = extract_dir.join("HTKK").join("HTKK.msi");
         assert!(extracted_msi.is_file());
         assert_eq!(fs::read(&extracted_msi).unwrap(), b"dummy-msi-payload");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_verify_sha256_required() {
+        let base = std::env::temp_dir().join(format!(
+            "tax_updater_sha_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let file_path = base.join("installer.exe");
+        fs::write(&file_path, b"hello-tax-updater").unwrap();
+        let actual = compute_file_sha256(&file_path).unwrap();
+
+        // Khớp (không phân biệt hoa/thường + khoảng trắng)
+        verify_sha256_required(&file_path, &format!("  {}  ", actual.to_uppercase())).unwrap();
+        assert!(file_path.is_file());
+
+        // Lệch mã băm -> xóa file tạm & báo lỗi
+        let wrong = "0".repeat(64);
+        assert!(verify_sha256_required(&file_path, &wrong).is_err());
+        assert!(!file_path.exists());
+
+        // Mã băm rỗng / sai định dạng -> xóa file tạm & báo lỗi
+        fs::write(&file_path, b"hello-tax-updater").unwrap();
+        assert!(verify_sha256_required(&file_path, "").is_err());
+        assert!(!file_path.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_missing_datafiles_guard_policy() {
+        // Chưa cài HTKK -> cho phép cài mới
+        assert_eq!(
+            handle_missing_htkk_datafiles(false, false, "C:\\HTKK\\DataFiles", None),
+            Ok(None)
+        );
+
+        // Đã cài HTKK nhưng thiếu DataFiles & chưa xác nhận -> chặn
+        assert_eq!(
+            handle_missing_htkk_datafiles(true, false, "C:\\HTKK\\DataFiles", None),
+            Err(ToolOpError::MissingHtkkDataFiles {
+                checked_paths: "C:\\HTKK\\DataFiles".to_string()
+            })
+        );
+
+        // Đã cài HTKK, thiếu DataFiles nhưng đã xác nhận bỏ qua -> cho phép
+        assert_eq!(
+            handle_missing_htkk_datafiles(true, true, "C:\\HTKK\\DataFiles", None),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn test_per_file_backup_and_restore_datafiles() {
+        let base = std::env::temp_dir().join(format!(
+            "tax_updater_per_file_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = base.join("HTKK").join("DataFiles");
+        let sub = src.join("0100123456");
+        let backup_root = base.join("HTKK_Backup");
+        let target = base.join("HTKK_New").join("DataFiles");
+
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("tokhai1.xml"), b"<xml>important-1</xml>").unwrap();
+        fs::write(sub.join("tokhai2.xml"), b"<xml>important-2</xml>").unwrap();
+
+        let backup_dir = backup_datafiles_to_root(&src, &backup_root, None)
+            .unwrap()
+            .expect("should create backup");
+
+        // Giả lập thư mục đích sau khi cài lại: mất tokhai1.xml, tokhai2.xml bị sửa hỏng, nhưng có thêm new_config.ini
+        fs::create_dir_all(target.join("0100123456")).unwrap();
+        fs::write(target.join("0100123456").join("tokhai2.xml"), b"corrupted").unwrap();
+        fs::write(target.join("new_config.ini"), b"keep-me=1").unwrap();
+
+        let restored = restore_datafiles_from_backup(&backup_dir, &target, None).unwrap();
+        assert!(restored);
+        assert_eq!(
+            fs::read(target.join("0100123456").join("tokhai1.xml")).unwrap(),
+            b"<xml>important-1</xml>"
+        );
+        assert_eq!(
+            fs::read(target.join("0100123456").join("tokhai2.xml")).unwrap(),
+            b"<xml>important-2</xml>"
+        );
+        // Tệp cấu hình mới hợp lệ vẫn được giữ nguyên
+        assert_eq!(fs::read(target.join("new_config.ini")).unwrap(), b"keep-me=1");
+
+        // Chạy restore lần nữa khi mọi tệp đã khớp SHA-256 -> trả về false (không cần chép bù)
+        assert!(!restore_datafiles_from_backup(&backup_dir, &target, None).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_extract_self_update_exe_from_zip() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!(
+            "tax_updater_self_zip_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let zip_path = base.join("tax_updater-windows-x86.zip");
+        let extract_dir = base.join("extracted");
+
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("tax_updater.exe", opts).unwrap();
+            zw.write_all(b"MZ-new-tax-updater-binary").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let exe_path = extract_self_update_exe_from_zip(&zip_path, &extract_dir, &tx).unwrap();
+        assert_eq!(
+            exe_path.file_name().and_then(|n| n.to_str()),
+            Some("tax_updater.exe")
+        );
+        assert_eq!(fs::read(&exe_path).unwrap(), b"MZ-new-tax-updater-binary");
 
         let _ = fs::remove_dir_all(&base);
     }

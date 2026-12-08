@@ -1,13 +1,14 @@
 {
   "app": {
-    "version": "1.0.0",
-    "download_url": "https://github.com/<OWNER>/<REPO>/releases/download/v1.0.0/tax_updater.exe",
+    "version": "1.1.0",
+    "download_url": "https://github.com/TaiGiap/tax-updater-rs/releases/download/v1.1.0/tax_updater-windows-x86.zip",
     "sha256": ""
   },
   "htkk": {
     "version": "5.8.6",
     "download_url": "https://www.fshare.vn/file/TUIQUS4Y8VJT",
     "package_type": "zip",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "installer_keyword": "setup",
     "silent_args": ["/SILENT"]
   },
@@ -15,6 +16,7 @@
     "version": "2.9.3",
     "download_url": "https://www.fshare.vn/file/NVAEX82A26CX",
     "package_type": "exe",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "silent_args": []
   }
 }

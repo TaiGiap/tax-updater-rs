@@ -1,10 +1,10 @@
 use crate::models::{
-    compare_versions, InstalledToolInfo, LogEntry, LogLevel, Manifest, ToolKind, ToolManifest,
-    WorkerEvent, APP_VERSION, DEFAULT_MANIFEST_URL,
+    compare_versions, InstalledToolInfo, LogEntry, LogLevel, Manifest, PendingHtkkAction,
+    ToolKind, ToolManifest, WorkerEvent, APP_VERSION, DEFAULT_MANIFEST_URL,
 };
 use crate::registry::detect_installed_tool;
 use crate::uac;
-use crate::updater;
+use crate::updater::{self, ToolOpError};
 use eframe::egui;
 use std::cmp::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -17,6 +17,7 @@ pub struct TaxUpdaterApp {
     manifest: Option<Manifest>,
     htkk_info: InstalledToolInfo,
     itax_info: InstalledToolInfo,
+    pending_htkk_confirm: Option<(PendingHtkkAction, String)>,
     logs: Vec<LogEntry>,
     busy: bool,
     progress_stage: String,
@@ -40,6 +41,7 @@ impl TaxUpdaterApp {
             manifest: None,
             htkk_info: InstalledToolInfo::default(),
             itax_info: InstalledToolInfo::default(),
+            pending_htkk_confirm: None,
             logs: Vec::new(),
             busy: false,
             progress_stage: String::new(),
@@ -118,6 +120,16 @@ impl TaxUpdaterApp {
                 WorkerEvent::InstalledRefreshed { htkk, itaxviewer } => {
                     self.htkk_info = htkk;
                     self.itax_info = itaxviewer;
+                }
+                WorkerEvent::HtkkDataFilesMissing {
+                    action,
+                    checked_paths,
+                } => {
+                    self.busy = false;
+                    self.progress_stage.clear();
+                    self.progress_downloaded = 0;
+                    self.progress_total = None;
+                    self.pending_htkk_confirm = Some((action, checked_paths));
                 }
                 WorkerEvent::TaskFinished { success, message } => {
                     self.busy = false;
@@ -198,6 +210,15 @@ impl TaxUpdaterApp {
     }
 
     fn spawn_install_tool(&mut self, kind: ToolKind, tool: ToolManifest) {
+        self.spawn_install_tool_with_skip(kind, tool, false);
+    }
+
+    fn spawn_install_tool_with_skip(
+        &mut self,
+        kind: ToolKind,
+        tool: ToolManifest,
+        allow_skip_backup: bool,
+    ) {
         if self.busy {
             return;
         }
@@ -206,21 +227,47 @@ impl TaxUpdaterApp {
         let tx = self.tx.clone();
 
         thread::spawn(move || {
-            let res = updater::install_or_update_tool(kind, &tool, &tx);
-            let _ = tx.send(match res {
-                Ok(()) => WorkerEvent::TaskFinished {
-                    success: true,
-                    message: format!("Hoàn tất cài đặt/cập nhật {}.", kind.display_name()),
-                },
-                Err(e) => WorkerEvent::TaskFinished {
-                    success: false,
-                    message: format!("Lỗi khi cài đặt {}: {e}", kind.display_name()),
-                },
-            });
+            match updater::install_or_update_tool_with_options(
+                kind,
+                &tool,
+                allow_skip_backup,
+                &tx,
+            ) {
+                Ok(()) => {
+                    let _ = tx.send(WorkerEvent::TaskFinished {
+                        success: true,
+                        message: format!("Hoàn tất cài đặt/cập nhật {}.", kind.display_name()),
+                    });
+                }
+                Err(ToolOpError::MissingHtkkDataFiles { checked_paths }) => {
+                    let _ = tx.send(WorkerEvent::HtkkDataFilesMissing {
+                        action: PendingHtkkAction::InstallOrUpdate {
+                            htkk: tool,
+                            itaxviewer_after: None,
+                        },
+                        checked_paths,
+                    });
+                }
+                Err(ToolOpError::Failed(e)) => {
+                    let _ = tx.send(WorkerEvent::TaskFinished {
+                        success: false,
+                        message: format!("Lỗi khi cài đặt {}: {e}", kind.display_name()),
+                    });
+                }
+            }
         });
     }
 
     fn spawn_update_all(&mut self, htkk: Option<ToolManifest>, itax: Option<ToolManifest>) {
+        self.spawn_update_all_with_skip(htkk, itax, false);
+    }
+
+    fn spawn_update_all_with_skip(
+        &mut self,
+        htkk: Option<ToolManifest>,
+        itax: Option<ToolManifest>,
+        allow_skip_backup: bool,
+    ) {
         if self.busy {
             return;
         }
@@ -230,16 +277,39 @@ impl TaxUpdaterApp {
 
         thread::spawn(move || {
             if let Some(t) = htkk {
-                if let Err(e) = updater::install_or_update_tool(ToolKind::Htkk, &t, &tx) {
-                    let _ = tx.send(WorkerEvent::TaskFinished {
-                        success: false,
-                        message: format!("Dừng cập nhật do lỗi HTKK: {e}"),
-                    });
-                    return;
+                match updater::install_or_update_tool_with_options(
+                    ToolKind::Htkk,
+                    &t,
+                    allow_skip_backup,
+                    &tx,
+                ) {
+                    Ok(()) => {}
+                    Err(ToolOpError::MissingHtkkDataFiles { checked_paths }) => {
+                        let _ = tx.send(WorkerEvent::HtkkDataFilesMissing {
+                            action: PendingHtkkAction::InstallOrUpdate {
+                                htkk: t,
+                                itaxviewer_after: itax,
+                            },
+                            checked_paths,
+                        });
+                        return;
+                    }
+                    Err(ToolOpError::Failed(e)) => {
+                        let _ = tx.send(WorkerEvent::TaskFinished {
+                            success: false,
+                            message: format!("Dừng cập nhật do lỗi HTKK: {e}"),
+                        });
+                        return;
+                    }
                 }
             }
             if let Some(t) = itax {
-                if let Err(e) = updater::install_or_update_tool(ToolKind::ITaxViewer, &t, &tx) {
+                if let Err(e) = updater::install_or_update_tool_with_options(
+                    ToolKind::ITaxViewer,
+                    &t,
+                    false,
+                    &tx,
+                ) {
                     let _ = tx.send(WorkerEvent::TaskFinished {
                         success: false,
                         message: format!("Lỗi khi cập nhật iTaxViewer: {e}"),
@@ -255,6 +325,15 @@ impl TaxUpdaterApp {
     }
 
     fn spawn_uninstall_tool(&mut self, kind: ToolKind, info: InstalledToolInfo) {
+        self.spawn_uninstall_tool_with_skip(kind, info, false);
+    }
+
+    fn spawn_uninstall_tool_with_skip(
+        &mut self,
+        kind: ToolKind,
+        info: InstalledToolInfo,
+        allow_skip_backup: bool,
+    ) {
         if self.busy {
             return;
         }
@@ -263,17 +342,26 @@ impl TaxUpdaterApp {
         let tx = self.tx.clone();
 
         thread::spawn(move || {
-            let res = updater::uninstall_tool(kind, &info, &tx);
-            let _ = tx.send(match res {
-                Ok(()) => WorkerEvent::TaskFinished {
-                    success: true,
-                    message: format!("Đã hoàn tất gỡ cài đặt {}.", kind.display_name()),
-                },
-                Err(e) => WorkerEvent::TaskFinished {
-                    success: false,
-                    message: format!("Lỗi khi gỡ cài đặt {}: {e}", kind.display_name()),
-                },
-            });
+            match updater::uninstall_tool_with_options(kind, &info, allow_skip_backup, &tx) {
+                Ok(()) => {
+                    let _ = tx.send(WorkerEvent::TaskFinished {
+                        success: true,
+                        message: format!("Đã hoàn tất gỡ cài đặt {}.", kind.display_name()),
+                    });
+                }
+                Err(ToolOpError::MissingHtkkDataFiles { checked_paths }) => {
+                    let _ = tx.send(WorkerEvent::HtkkDataFilesMissing {
+                        action: PendingHtkkAction::Uninstall(info),
+                        checked_paths,
+                    });
+                }
+                Err(ToolOpError::Failed(e)) => {
+                    let _ = tx.send(WorkerEvent::TaskFinished {
+                        success: false,
+                        message: format!("Lỗi khi gỡ cài đặt {}: {e}", kind.display_name()),
+                    });
+                }
+            }
         });
     }
 
@@ -346,6 +434,82 @@ impl eframe::App for TaxUpdaterApp {
         self.drain_events(ctx);
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
+        if let Some((pending_action, checked_paths)) = self.pending_htkk_confirm.clone() {
+            egui::Window::new("Cảnh báo mất dữ liệu HTKK")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(480.0);
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(90, 20, 20))
+                        .inner_margin(10.0)
+                        .rounding(4.0)
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 180, 180),
+                                "Hệ thống phát hiện HTKK đang cài đặt trên máy nhưng KHÔNG tìm thấy thư mục dữ liệu DataFiles!",
+                            );
+                        });
+                    ui.add_space(6.0);
+                    ui.label("Việc tiếp tục gỡ cài đặt hoặc cài đè có thể làm mất dữ liệu tờ khai cũ nếu bạn chưa tự sao lưu.");
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("Các đường dẫn đã kiểm tra: {checked_paths}"))
+                                .small(),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Hủy thao tác (Khuyên dùng)").clicked() {
+                            self.pending_htkk_confirm = None;
+                            self.push_log(
+                                LogLevel::Warning,
+                                "Đã hủy thao tác HTKK để bảo toàn dữ liệu theo lựa chọn của người dùng.",
+                            );
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new("Tôi hiểu rủi ro, vẫn tiếp tục không sao lưu")
+                                    .color(egui::Color32::from_rgb(255, 130, 130)),
+                            )
+                            .clicked()
+                        {
+                            self.pending_htkk_confirm = None;
+                            match pending_action {
+                                PendingHtkkAction::InstallOrUpdate {
+                                    htkk,
+                                    itaxviewer_after,
+                                } => {
+                                    if let Some(itax) = itaxviewer_after {
+                                        self.spawn_update_all_with_skip(
+                                            Some(htkk),
+                                            Some(itax),
+                                            true,
+                                        );
+                                    } else {
+                                        self.spawn_install_tool_with_skip(
+                                            ToolKind::Htkk,
+                                            htkk,
+                                            true,
+                                        );
+                                    }
+                                }
+                                PendingHtkkAction::Uninstall(info) => {
+                                    self.spawn_uninstall_tool_with_skip(
+                                        ToolKind::Htkk,
+                                        info,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                });
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
