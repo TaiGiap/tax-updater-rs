@@ -6,17 +6,17 @@
   },
   "htkk": {
     "version": "5.8.6",
-    "download_url": "https://www.fshare.vn/file/TUIQUS4Y8VJT",
-    "package_type": "zip",
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "download_url": "https://github.com/TaiGiap/tax-updater-rs/releases/download/tools-mirror/HTKK_v5.8.6_signed.rar",
+    "package_type": "rar",
+    "sha256": "e7293a9a9510228034db131ce615ee3f511e45dcaa39e5c79b9bc4f725d40826",
     "installer_keyword": "setup",
     "silent_args": ["/SILENT"]
   },
   "itaxviewer": {
     "version": "2.9.3",
-    "download_url": "https://www.fshare.vn/file/NVAEX82A26CX",
-    "package_type": "exe",
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "download_url": "https://github.com/TaiGiap/tax-updater-rs/releases/download/tools-mirror/iTaxViewer2.9.3v.zip",
+    "package_type": "zip",
+    "sha256": "5b77002999d7ace21a5d2da3a56310ed2bf408ada1455fe0797b0c14ac72998e",
     "silent_args": []
   }
 }
