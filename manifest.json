@@ -6,14 +6,14 @@
   },
   "htkk": {
     "version": "5.8.6",
-    "download_url": "https://fa.getpedia.net/data?q=%3DUDN1kTO5YjMygTM1IjMzkzM2wXMzETMxwHcppnL20COtUjdts2a0h2LxAzLyEzL2IDMy8SZslmZvEGdhR2L",
+    "download_url": "https://www.fshare.vn/file/TUIQUS4Y8VJT",
     "package_type": "zip",
     "installer_keyword": "setup",
     "silent_args": ["/SILENT"]
   },
   "itaxviewer": {
-    "version": "2.9.0",
-    "download_url": "https://fa.getpedia.net/data?q=2UjN3gTN4YzN2ATNyIzM5MjN8hzNzMTO8VGel5CMtkTLyIXZ3VWa2hXY0l2L3IzLxEzL2IDMy8SZslmZvEGdhR2L",
+    "version": "2.9.3",
+    "download_url": "https://www.fshare.vn/file/NVAEX82A26CX",
     "package_type": "exe",
     "silent_args": []
   }
