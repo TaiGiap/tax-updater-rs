@@ -6,6 +6,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/icon.png");
+    println!("cargo:rerun-if-env-changed=YY_THUNKS_OBJ");
     if env::var("CARGO_CFG_WINDOWS").is_err() {
         return;
     }
@@ -21,6 +22,18 @@ fn main() {
         let mut res = winres::WindowsResource::new();
         res.set_icon(icon_path.to_str().expect("Invalid UTF-8 icon path"));
         res.compile().expect("Failed to compile Windows resources");
+    }
+
+    if let Ok(thunks_obj) = env::var("YY_THUNKS_OBJ") {
+        let trimmed = thunks_obj.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            assert!(p.is_file(), "YY_THUNKS_OBJ not found: {}", p.display());
+            println!("cargo:rustc-link-arg={}", p.display());
+            if target_env == "msvc" {
+                println!("cargo:rustc-link-arg=/SUBSYSTEM:WINDOWS,6.01");
+            }
+        }
     }
 }
 

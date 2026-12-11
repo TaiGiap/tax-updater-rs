@@ -33,6 +33,22 @@ jobs:
       - name: Run unit tests (i686-pc-windows-msvc)
         run: cargo test --target i686-pc-windows-msvc
 
+      - name: Download YY-Thunks for Windows 7 (x86)
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod "https://api.github.com/repos/Chuyu-Team/YY-Thunks/releases/latest"
+          $asset = $rel.assets | Where-Object { $_.name -eq "YY-Thunks-Objs.zip" } | Select-Object -First 1
+          if (-not $asset) { throw "YY-Thunks-Objs.zip asset not found in latest release" }
+          $thunksDir = Join-Path $env:RUNNER_TEMP "yy-thunks"
+          New-Item -ItemType Directory -Force -Path $thunksDir | Out-Null
+          $zipPath = Join-Path $thunksDir "YY-Thunks-Objs.zip"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath $thunksDir -Force
+          $obj = Get-ChildItem -Path $thunksDir -Recurse -Filter "YY_Thunks_for_Win7.obj" | Where-Object { $_.FullName -match "\\x86\\" } | Select-Object -First 1
+          if (-not $obj) { throw "objs/x86/YY_Thunks_for_Win7.obj not found after extraction" }
+          Write-Host "Using YY-Thunks object: $($obj.FullName)"
+          "YY_THUNKS_OBJ=$($obj.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Build release binary (i686-pc-windows-msvc)
         run: cargo build --release --target i686-pc-windows-msvc
 
