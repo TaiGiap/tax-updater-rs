@@ -733,9 +733,6 @@ impl TaxUpdaterApp {
                 if let Some(dn) = &installed.display_name {
                     render_small_wrapped(ui, format!("Tên đăng ký: {dn}"));
                 }
-                if let Some(src) = &installed.detection_source {
-                    render_small_wrapped(ui, format!("Nguồn: {src}"));
-                }
                 if let Some(loc) = &installed.install_location {
                     render_small_wrapped(ui, format!("Thư mục: {loc}"));
                 }
