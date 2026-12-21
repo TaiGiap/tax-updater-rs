@@ -5,10 +5,10 @@
     "sha256": "66f529553e196cbac5bfdf352665d3ed2579e837bcff33eef1b3e85204f13a33"
   },
   "htkk": {
-    "version": "5.8.6",
-    "download_url": "https://www.fshare.vn/file/TUIQUS4Y8VJT",
+    "version": "5.8.7",
+    "download_url": "https://www.fshare.vn/file/8EYFX5K72FPX",
     "package_type": "rar",
-    "sha256": "e7293a9a9510228034db131ce615ee3f511e45dcaa39e5c79b9bc4f725d40826",
+    "sha256": "a15631b836b3511741d33fac76d7a42d0461fadd90d19f82a1338b5ac372cb5e",
     "installer_keyword": "setup",
     "silent_args": ["/SILENT"]
   },
