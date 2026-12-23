@@ -29,8 +29,11 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let app_title = "Tax Updater - Quản lý HTKK & iTaxViewer | Tác giả: Tài Giáp";
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_title(app_title)
             .with_icon(std::sync::Arc::new(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
                     .unwrap_or_else(|_| eframe::egui::IconData::default()),
@@ -41,7 +44,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Tax Updater - Quản lý HTKK & iTaxViewer",
+        app_title,
         options,
         Box::new(move |cc| Ok(Box::new(TaxUpdaterApp::new(cc, is_admin, uac_declined)))),
     )
