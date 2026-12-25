@@ -1,8 +1,8 @@
 {
   "app": {
-    "version": "1.3.0",
-    "download_url": "https://github.com/TaiGiap/tax-updater-rs/releases/download/v1.3.0/tax_updater-windows-x86.zip",
-    "sha256": "e2e98707c1df3f957466260c1a16dab8db40b37e69881edf9b46a33476286704"
+    "version": "1.3.1",
+    "download_url": "https://github.com/TaiGiap/tax-updater-rs/releases/download/v1.3.1/tax_updater-windows-x86.zip",
+    "sha256": "b64158d98d51403acb1a4fd643b9a1be179071aef5b8d6a3dd809b799c94e441"
   },
   "htkk": {
     "version": "5.8.9",
@@ -10,7 +10,9 @@
     "package_type": "rar",
     "sha256": "39dd5b0b3a8dc8dc28b4d8c81f8ae1db36c6470ba4a0d05f2bd85349b3329505",
     "installer_keyword": "setup",
-    "silent_args": ["/SILENT"]
+    "silent_args": [
+      "/SILENT"
+    ]
   },
   "itaxviewer": {
     "version": "2.9.6",
