@@ -1,12 +1,14 @@
 use crate::models::{
-    compare_versions, InstalledToolInfo, LogEntry, LogLevel, Manifest, PendingHtkkAction,
-    ToolKind, ToolManifest, WorkerEvent, APP_VERSION, DEFAULT_MANIFEST_URL,
+    compare_versions, GdtDirectConfirm, GdtToolInfo, InstalledToolInfo, LogEntry, LogLevel,
+    Manifest, PendingHtkkAction, ToolKind, ToolManifest, WorkerEvent, APP_VERSION,
+    DEFAULT_MANIFEST_URL,
 };
 use crate::registry::detect_installed_tool;
 use crate::uac;
 use crate::updater::{self, ToolOpError};
 use eframe::egui;
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -15,6 +17,9 @@ pub struct TaxUpdaterApp {
     auto_started: bool,
     header_icon: Option<egui::TextureHandle>,
     manifest: Option<Manifest>,
+    gdt_tools: Vec<GdtToolInfo>,
+    gdt_status_message: Option<(bool, String)>,
+    pending_gdt_confirms: VecDeque<GdtDirectConfirm>,
     htkk_info: InstalledToolInfo,
     itax_info: InstalledToolInfo,
     pending_htkk_confirm: Option<(PendingHtkkAction, String)>,
@@ -39,6 +44,9 @@ impl TaxUpdaterApp {
             auto_started: false,
             header_icon,
             manifest: None,
+            gdt_tools: Vec::new(),
+            gdt_status_message: None,
+            pending_gdt_confirms: VecDeque::new(),
             htkk_info: InstalledToolInfo::default(),
             itax_info: InstalledToolInfo::default(),
             pending_htkk_confirm: None,
@@ -114,6 +122,20 @@ impl TaxUpdaterApp {
                                 LogLevel::Warning,
                                 format!("Không thể tải manifest từ GitHub ({e}). Vẫn giữ kết quả quét cục bộ trên máy."),
                             );
+                        }
+                    }
+                }
+                WorkerEvent::GdtCheckFinished(res) => {
+                    self.busy = false;
+                    self.progress_stage.clear();
+                    self.progress_downloaded = 0;
+                    self.progress_total = None;
+                    match res {
+                        Ok(tools) => self.handle_gdt_check_result(tools),
+                        Err(e) => {
+                            let msg = format!("Kiểm tra từ Cổng Thuế thất bại: {e}");
+                            self.gdt_status_message = Some((false, msg.clone()));
+                            self.push_log(LogLevel::Error, msg);
                         }
                     }
                 }
@@ -206,6 +228,183 @@ impl TaxUpdaterApp {
 
             let res = updater::fetch_manifest(DEFAULT_MANIFEST_URL, &tx);
             let _ = tx.send(WorkerEvent::ManifestLoaded(res));
+        });
+    }
+
+    fn spawn_check_gdt_portal(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.gdt_status_message = None;
+        self.progress_stage = "Đang kiểm tra phiên bản từ Cổng Dịch vụ công Thuế...".to_string();
+        let tx = self.tx.clone();
+
+        thread::spawn(move || {
+            let res = updater::check_gdt_portal(&tx);
+            let _ = tx.send(WorkerEvent::GdtCheckFinished(res));
+        });
+    }
+
+    fn handle_gdt_check_result(&mut self, tools: Vec<GdtToolInfo>) {
+        self.gdt_tools = tools.clone();
+        self.pending_gdt_confirms.clear();
+
+        let mut all_up_to_date = true;
+        let mut matched_manifest_installs: Vec<(ToolKind, ToolManifest)> = Vec::new();
+
+        for gdt in &tools {
+            let name = gdt.kind.display_name();
+            let local_info = match gdt.kind {
+                ToolKind::Htkk => &self.htkk_info,
+                ToolKind::ITaxViewer => &self.itax_info,
+            };
+            let local_installed = local_info.installed;
+            let local_version = local_info.version.clone();
+            let manifest_tool = self.manifest.as_ref().map(|m| match gdt.kind {
+                ToolKind::Htkk => &m.htkk,
+                ToolKind::ITaxViewer => &m.itaxviewer,
+            });
+            let manifest_version = manifest_tool.map(|mt| mt.version.clone());
+
+            // Nếu URL trùng với manifest.json và manifest có SHA-256 thật -> dùng luôn luồng chuẩn manifest
+            let matches_manifest = manifest_tool
+                .filter(|mt| {
+                    mt.download_url
+                        .trim()
+                        .eq_ignore_ascii_case(gdt.download_url.trim())
+                        && updater::is_valid_real_sha256(&mt.sha256)
+                })
+                .cloned();
+
+            // So sánh với bản đang cài trên máy
+            let up_to_date_on_machine = local_installed
+                && local_version
+                    .as_deref()
+                    .map(|lv| compare_versions(lv, &gdt.version) != Ordering::Less)
+                    .unwrap_or(false);
+
+            if up_to_date_on_machine {
+                let lv = local_version.as_deref().unwrap_or("");
+                self.push_log(
+                    LogLevel::Success,
+                    format!(
+                        "[Cổng Thuế] {name}: Đã ở phiên bản mới nhất trên Cổng Thuế (trên máy: v{lv}, Cổng Thuế: v{}).",
+                        gdt.version
+                    ),
+                );
+                continue;
+            }
+
+            all_up_to_date = false;
+
+            if let Some(mt) = matches_manifest {
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "[Cổng Thuế] {name} v{} trùng URL với manifest.json — dùng mã SHA-256 đã xác thực trong manifest để tải và cài.",
+                        gdt.version
+                    ),
+                );
+                matched_manifest_installs.push((gdt.kind, mt));
+            } else {
+                // Cổng Thuế có bản mới hơn chưa kịp lên manifest.json -> hỏi xác nhận người dùng
+                self.push_log(
+                    LogLevel::Warning,
+                    format!(
+                        "[Cổng Thuế] Phát hiện {name} v{} mới trên Cổng Thuế nhưng chưa khớp/chưa có SHA-256 trên manifest.json. Chờ người dùng xác nhận...",
+                        gdt.version
+                    ),
+                );
+                self.pending_gdt_confirms.push_back(GdtDirectConfirm {
+                    tool: gdt.clone(),
+                    local_version,
+                    manifest_version,
+                });
+            }
+        }
+
+        if all_up_to_date && !tools.is_empty() {
+            self.gdt_status_message = Some((
+                true,
+                "Đã ở phiên bản mới nhất trên Cổng Thuế.".to_string(),
+            ));
+        } else if !self.pending_gdt_confirms.is_empty() {
+            self.gdt_status_message = Some((
+                false,
+                "Phát hiện bản mới trên Cổng Thuế chưa có trên manifest.json (xem hộp thoại xác nhận)."
+                    .to_string(),
+            ));
+        } else if !matched_manifest_installs.is_empty() {
+            let summary = matched_manifest_installs
+                .iter()
+                .map(|(k, mt)| format!("{} v{}", k.display_name(), mt.version))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.gdt_status_message = Some((
+                true,
+                format!("Đã khớp manifest.json (có SHA-256): {summary}. Đang bắt đầu cập nhật chuẩn..."),
+            ));
+            // Dùng luồng chuẩn có xác thực SHA-256 từ manifest.json
+            let mut htkk_m = None;
+            let mut itax_m = None;
+            for (k, mt) in matched_manifest_installs {
+                match k {
+                    ToolKind::Htkk => htkk_m = Some(mt),
+                    ToolKind::ITaxViewer => itax_m = Some(mt),
+                }
+            }
+            if htkk_m.is_some() && itax_m.is_some() {
+                self.spawn_update_all(htkk_m, itax_m);
+            } else if let Some(h) = htkk_m {
+                self.spawn_install_tool(ToolKind::Htkk, h);
+            } else if let Some(i) = itax_m {
+                self.spawn_install_tool(ToolKind::ITaxViewer, i);
+            }
+        }
+    }
+
+    fn spawn_install_direct_from_gdt(&mut self, gdt: GdtToolInfo, allow_skip_backup: bool) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.progress_stage = format!(
+            "Đang chuẩn bị cài trực tiếp {} v{} từ Cổng Thuế...",
+            gdt.kind.display_name(),
+            gdt.version
+        );
+        let tx = self.tx.clone();
+
+        thread::spawn(move || {
+            match updater::install_direct_from_gdt_with_options(&gdt, allow_skip_backup, &tx) {
+                Ok(()) => {
+                    let _ = tx.send(WorkerEvent::TaskFinished {
+                        success: true,
+                        message: format!(
+                            "Hoàn tất cài đặt trực tiếp {} v{} từ Cổng Thuế.",
+                            gdt.kind.display_name(),
+                            gdt.version
+                        ),
+                    });
+                }
+                Err(ToolOpError::MissingHtkkDataFiles { checked_paths }) => {
+                    let _ = tx.send(WorkerEvent::HtkkDataFilesMissing {
+                        action: PendingHtkkAction::InstallDirectFromGdt(gdt),
+                        checked_paths,
+                    });
+                }
+                Err(ToolOpError::Failed(e)) => {
+                    let _ = tx.send(WorkerEvent::TaskFinished {
+                        success: false,
+                        message: format!(
+                            "Lỗi khi cài đặt trực tiếp {} v{} từ Cổng Thuế: {e}",
+                            gdt.kind.display_name(),
+                            gdt.version
+                        ),
+                    });
+                }
+            }
         });
     }
 
@@ -499,6 +698,9 @@ impl eframe::App for TaxUpdaterApp {
                                         );
                                     }
                                 }
+                                PendingHtkkAction::InstallDirectFromGdt(gdt) => {
+                                    self.spawn_install_direct_from_gdt(gdt, true);
+                                }
                                 PendingHtkkAction::Uninstall(info) => {
                                     self.spawn_uninstall_tool_with_skip(
                                         ToolKind::Htkk,
@@ -510,6 +712,72 @@ impl eframe::App for TaxUpdaterApp {
                         }
                     });
                 });
+        }
+
+        if self.pending_htkk_confirm.is_none() && !self.busy {
+            if let Some(confirm) = self.pending_gdt_confirms.front().cloned() {
+                let tool_name = confirm.tool.kind.display_name();
+                let mut close_pop = false;
+                let mut accept_direct = false;
+
+                egui::Window::new(format!("Phát hiện {tool_name} mới từ Cổng Thuế"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_max_width(500.0);
+                        ui.label(format!(
+                            "Phiên bản phát hiện trên Cổng Dịch vụ công Thuế: v{} ({})",
+                            confirm.tool.version,
+                            confirm.tool.package_type.to_uppercase()
+                        ));
+                        ui.label(format!("Tên tệp: {}", confirm.tool.filename));
+                        if let Some(lv) = &confirm.local_version {
+                            ui.label(format!("Phiên bản đang cài trên máy: v{lv}"));
+                        } else {
+                            ui.label("Phiên bản đang cài trên máy: Chưa cài đặt / không rõ");
+                        }
+                        if let Some(mv) = &confirm.manifest_version {
+                            ui.label(format!("Phiên bản hiện có trên manifest.json: v{mv}"));
+                        }
+                        ui.add_space(6.0);
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(85, 55, 15))
+                            .inner_margin(10.0)
+                            .rounding(4.0)
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 220, 140),
+                                    "Cảnh báo: Phiên bản này chưa kịp cập nhật mã SHA-256 đối chiếu trên manifest.json. Ứng dụng vẫn sẽ chặn HTML, kiểm tra dung lượng > 1 MB, kiểm tra magic bytes ZIP/RAR và giải nén thử 100% vào thư mục tạm trước khi gỡ bản cũ hoặc đụng tới dữ liệu DataFiles.",
+                                );
+                            });
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Tải & Cài trực tiếp").clicked() {
+                                accept_direct = true;
+                                close_pop = true;
+                            }
+                            if ui.button("Hủy").clicked() {
+                                close_pop = true;
+                            }
+                        });
+                    });
+
+                if close_pop {
+                    self.pending_gdt_confirms.pop_front();
+                    if accept_direct {
+                        self.spawn_install_direct_from_gdt(confirm.tool, false);
+                    } else {
+                        self.push_log(
+                            LogLevel::Info,
+                            format!(
+                                "[Cổng Thuế] Người dùng đã hủy cài trực tiếp {tool_name} v{}.",
+                                confirm.tool.version
+                            ),
+                        );
+                    }
+                }
+            }
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -614,14 +882,21 @@ impl eframe::App for TaxUpdaterApp {
 
             ui.add_space(8.0);
 
-            // Update All & Quét lại máy & Progress
-            ui.horizontal(|ui| {
+            // Update All & Kiểm tra từ Cổng Thuế & Quét lại máy & Progress
+            ui.horizontal_wrapped(|ui| {
                 let can_update_all = !self.busy && self.manifest.is_some();
                 if ui
                     .add_enabled(can_update_all, egui::Button::new("Cập nhật tất cả (HTKK + iTaxViewer)"))
                     .clicked()
                 {
                     self.spawn_update_all(htkk_remote, itax_remote);
+                }
+
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Kiểm tra từ Cổng Thuế"))
+                    .clicked()
+                {
+                    self.spawn_check_gdt_portal();
                 }
 
                 if ui
@@ -636,6 +911,16 @@ impl eframe::App for TaxUpdaterApp {
                     ui.label(&self.progress_stage);
                 }
             });
+
+            if let Some((ok, status_msg)) = &self.gdt_status_message {
+                ui.add_space(3.0);
+                let color = if *ok {
+                    egui::Color32::from_rgb(100, 220, 120)
+                } else {
+                    egui::Color32::from_rgb(240, 200, 90)
+                };
+                ui.colored_label(color, status_msg);
+            }
 
             if self.busy && !self.progress_stage.is_empty() {
                 ui.add_space(4.0);
@@ -766,6 +1051,28 @@ impl TaxUpdaterApp {
                     ui.colored_label(status_color, status_text);
                 } else {
                     ui.weak("Chưa có dữ liệu từ manifest.json");
+                }
+
+                if let Some(gdt) = self.gdt_tools.iter().find(|t| t.kind == kind).cloned() {
+                    let gdt_text = format!(
+                        "Cổng Thuế: v{} ({})",
+                        gdt.version,
+                        gdt.package_type.to_uppercase()
+                    );
+                    let up_to_date = installed.installed
+                        && installed
+                            .version
+                            .as_deref()
+                            .map(|lv| compare_versions(lv, &gdt.version) != Ordering::Less)
+                            .unwrap_or(false);
+                    if up_to_date {
+                        render_small_wrapped(
+                            ui,
+                            format!("{gdt_text} — Đã ở phiên bản mới nhất trên Cổng Thuế"),
+                        );
+                    } else {
+                        render_small_wrapped(ui, gdt_text);
+                    }
                 }
 
                 ui.add_space(8.0);

@@ -8,6 +8,9 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/TaiGiap/tax-updater-rs/main/manifest.json";
 
+/// URL trang trợ giúp / tải bộ cài của Cổng Dịch vụ công Thuế (GDT).
+pub const GDT_HELP_URL: &str = "https://dichvucong.gdt.gov.vn/tthc/homelogin/trogiup/views";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub app: AppManifest,
@@ -88,12 +91,29 @@ impl LogEntry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GdtToolInfo {
+    pub kind: ToolKind,
+    pub version: String,
+    pub download_url: String,
+    pub package_type: String,
+    pub filename: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GdtDirectConfirm {
+    pub tool: GdtToolInfo,
+    pub local_version: Option<String>,
+    pub manifest_version: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum PendingHtkkAction {
     InstallOrUpdate {
         htkk: ToolManifest,
         itaxviewer_after: Option<ToolManifest>,
     },
+    InstallDirectFromGdt(GdtToolInfo),
     Uninstall(InstalledToolInfo),
 }
 
@@ -106,6 +126,7 @@ pub enum WorkerEvent {
         stage: String,
     },
     ManifestLoaded(Result<Manifest, String>),
+    GdtCheckFinished(Result<Vec<GdtToolInfo>, String>),
     InstalledRefreshed {
         htkk: InstalledToolInfo,
         itaxviewer: InstalledToolInfo,
@@ -165,6 +186,8 @@ mod tests {
         assert_eq!(compare_versions("5.2.6", "5.2.5"), Ordering::Greater);
         assert_eq!(compare_versions("2.4.1", "2.4.1.0"), Ordering::Equal);
         assert_eq!(compare_versions("2.4.1", "2.4.1.1"), Ordering::Less);
+        assert_eq!(compare_versions("5.8.9", "5.8.7"), Ordering::Greater);
+        assert_eq!(compare_versions("2.9.6", "2.9.3"), Ordering::Greater);
     }
 
     #[test]

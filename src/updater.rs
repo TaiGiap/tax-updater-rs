@@ -1,6 +1,6 @@
 use crate::models::{
-    compare_versions, AppManifest, InstalledToolInfo, LogLevel, Manifest, ToolKind, ToolManifest,
-    WorkerEvent,
+    compare_versions, AppManifest, GdtToolInfo, InstalledToolInfo, LogLevel, Manifest, ToolKind,
+    ToolManifest, WorkerEvent, GDT_HELP_URL,
 };
 use crate::registry::{
     decode_xml_bytes, detect_installed_tool, find_htkk_datafiles_dir_with_checked,
@@ -89,7 +89,508 @@ pub fn is_likely_html_payload(chunk: &[u8]) -> bool {
     let text = String::from_utf8_lossy(&chunk[..preview_len]);
     let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let lower = trimmed.to_lowercase();
-    lower.starts_with("<!doctype html") || lower.starts_with("<html")
+    lower.starts_with("<!doctype") || lower.starts_with("<html")
+}
+
+pub const MIN_INSTALLER_SIZE_BYTES: u64 = 1 * 1024 * 1024;
+
+pub fn is_valid_real_sha256(s: &str) -> bool {
+    let trimmed = s.trim();
+    is_valid_sha256_hex(trimmed) && !trimmed.chars().all(|c| c == '0')
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_basic_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_html_attr(tag_attrs: &str, attr_name: &str) -> Option<String> {
+    let lower = tag_attrs.to_lowercase();
+    let bytes = lower.as_bytes();
+    let name_bytes = attr_name.as_bytes();
+    let mut pos = 0;
+
+    while pos + name_bytes.len() <= bytes.len() {
+        let Some(rel) = lower[pos..].find(attr_name) else {
+            break;
+        };
+        let start = pos + rel;
+        let before_ok = start == 0
+            || bytes[start - 1].is_ascii_whitespace()
+            || bytes[start - 1] == b'/'
+            || bytes[start - 1] == b'"'
+            || bytes[start - 1] == b'\'';
+        let mut cursor = start + name_bytes.len();
+        if before_ok {
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && bytes[cursor] == b'=' {
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor < bytes.len() {
+                    let quote = bytes[cursor];
+                    if quote == b'"' || quote == b'\'' {
+                        cursor += 1;
+                        if let Some(end_rel) = tag_attrs[cursor..].find(quote as char) {
+                            return Some(decode_basic_html_entities(
+                                &tag_attrs[cursor..cursor + end_rel],
+                            ));
+                        }
+                        return None;
+                    } else {
+                        let end = tag_attrs[cursor..]
+                            .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                            .map(|e| cursor + e)
+                            .unwrap_or(tag_attrs.len());
+                        return Some(decode_basic_html_entities(&tag_attrs[cursor..end]));
+                    }
+                }
+            }
+        }
+        pos = start + name_bytes.len();
+    }
+    None
+}
+
+fn has_css_class(tag_attrs: &str, class_name: &str) -> bool {
+    extract_html_attr(tag_attrs, "class")
+        .map(|cls| cls.split_ascii_whitespace().any(|c| c.eq_ignore_ascii_case(class_name)))
+        .unwrap_or(false)
+}
+
+fn extract_link_text_div(inner_html: &str) -> Option<String> {
+    let lower = inner_html.to_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<div") {
+        let tag_start = pos + rel;
+        let Some(gt_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let attrs_start = tag_start + 4;
+        let attrs_end = tag_start + gt_rel;
+        let attrs = &inner_html[attrs_start..attrs_end];
+        if has_css_class(attrs, "link-text") {
+            let content_start = attrs_end + 1;
+            if let Some(close_rel) = lower[content_start..].find("</div>") {
+                let raw = &inner_html[content_start..content_start + close_rel];
+                let cleaned = collapse_whitespace(&decode_basic_html_entities(&strip_html_tags(raw)));
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+        }
+        pos = attrs_end + 1;
+    }
+    None
+}
+
+/// Phân tích HTML trang Cổng Dịch vụ công Thuế (GDT) để lấy chính xác link Fshare của
+/// `Phần mềm HTKK` và `iTaxViewer` (từ `<a class="link-item">` có `<div class="link-text">`).
+/// Loại bỏ tuyệt đối `HTKK_DLL`, `iTaxViewer_DLL`, `CT SigningHub`, `eSigner` và các mục khác.
+pub fn parse_gdt_portal_links(html: &str) -> Vec<(ToolKind, String)> {
+    let lower = html.to_lowercase();
+    let mut pos = 0;
+    let mut htkk_url: Option<String> = None;
+    let mut itax_url: Option<String> = None;
+
+    while let Some(rel) = lower[pos..].find("<a") {
+        let tag_start = pos + rel;
+        let after_a = lower.as_bytes().get(tag_start + 2).copied();
+        if !matches!(after_a, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>')) {
+            pos = tag_start + 2;
+            continue;
+        }
+        let Some(gt_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let attrs_end = tag_start + gt_rel;
+        let attrs = &html[tag_start + 2..attrs_end];
+        let body_start = attrs_end + 1;
+        let Some(close_rel) = lower[body_start..].find("</a>") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        let inner = &html[body_start..body_end];
+        pos = body_end + 4;
+
+        if !has_css_class(attrs, "link-item") {
+            continue;
+        }
+        let Some(href) = extract_html_attr(attrs, "href") else {
+            continue;
+        };
+        let href = href.trim().to_string();
+        if !href.to_lowercase().contains("fshare.vn") {
+            continue;
+        }
+
+        let Some(title) = extract_link_text_div(inner) else {
+            continue;
+        };
+        let title_lower = title.to_lowercase();
+        if title_lower.contains("dll") {
+            continue;
+        }
+
+        if htkk_url.is_none() && title_lower == "phần mềm htkk" {
+            htkk_url = Some(href);
+        } else if itax_url.is_none() && title_lower == "itaxviewer" {
+            itax_url = Some(href);
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Some(u) = htkk_url {
+        out.push((ToolKind::Htkk, u));
+    }
+    if let Some(u) = itax_url {
+        out.push((ToolKind::ITaxViewer, u));
+    }
+    out
+}
+
+/// Tách số phiên bản đầu tiên khớp mẫu `\d+\.\d+(?:\.\d+)+` (ví dụ `5.8.9`, `2.9.6`, `1.2.3.4`).
+pub fn extract_version_from_text(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+
+    while i < n {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut segments = 0usize;
+        let mut valid_end = start;
+
+        loop {
+            let seg_start = i;
+            while i < n && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == seg_start {
+                break;
+            }
+            segments += 1;
+            valid_end = i;
+
+            if i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+
+        if segments >= 3 {
+            return Some(text[start..valid_end].to_string());
+        }
+        i = valid_end.max(start + 1);
+    }
+
+    None
+}
+
+/// Tách tên tệp từ header `Content-Disposition` (ưu tiên `filename*=UTF-8''...`, sau đó `filename="..."`).
+pub fn extract_filename_from_content_disposition(cd: &str) -> Option<String> {
+    let lower = cd.to_lowercase();
+    let raw_name = if let Some(idx) = lower.find("filename*=utf-8''") {
+        let start = idx + "filename*=utf-8''".len();
+        let end = cd[start..]
+            .find([';', '\r', '\n'])
+            .map(|r| start + r)
+            .unwrap_or(cd.len());
+        percent_decode(cd[start..end].trim().trim_matches('"'))
+    } else if let Some(idx) = lower.find("filename=") {
+        let start = idx + "filename=".len();
+        let rest = cd[start..].trim_start();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let end = quoted.find('"').unwrap_or(quoted.len());
+            percent_decode(&quoted[..end])
+        } else {
+            let end = rest.find([';', '\r', '\n']).unwrap_or(rest.len());
+            percent_decode(rest[..end].trim())
+        }
+    } else {
+        return None;
+    };
+
+    let basename = raw_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&raw_name)
+        .trim();
+    if basename.is_empty() {
+        None
+    } else {
+        Some(basename.to_string())
+    }
+}
+
+/// Tách tên tệp từ `Content-Disposition` hoặc đường dẫn URL cuối cùng sau redirect.
+pub fn extract_filename_from_cd_or_url(
+    content_disposition: Option<&str>,
+    final_url: &str,
+) -> Option<String> {
+    if let Some(cd) = content_disposition {
+        if let Some(name) = extract_filename_from_content_disposition(cd) {
+            return Some(name);
+        }
+    }
+
+    let without_frag = final_url.split('#').next().unwrap_or(final_url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let last_seg = without_query.rsplit('/').next()?;
+    let decoded = percent_decode(last_seg).trim().to_string();
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+fn infer_package_type(filename: &str, content_type: Option<&str>) -> Option<String> {
+    let lower_name = filename.to_lowercase();
+    if lower_name.ends_with(".rar") {
+        return Some("rar".to_string());
+    }
+    if lower_name.ends_with(".zip") {
+        return Some("zip".to_string());
+    }
+    if let Some(ct) = content_type {
+        let ct_lower = ct.to_lowercase();
+        if ct_lower.contains("rar") {
+            return Some("rar".to_string());
+        }
+        if ct_lower.contains("zip") {
+            return Some("zip".to_string());
+        }
+    }
+    None
+}
+
+fn is_html_content_type(content_type: Option<&str>) -> bool {
+    content_type
+        .map(|ct| {
+            let l = ct.to_lowercase();
+            l.contains("text/html") || l.contains("application/xhtml")
+        })
+        .unwrap_or(false)
+}
+
+fn probe_fshare_metadata(
+    client: &Client,
+    kind: ToolKind,
+    fshare_url: &str,
+    tx: &Sender<WorkerEvent>,
+) -> Result<GdtToolInfo, String> {
+    let name = kind.display_name();
+
+    // Ưu tiên HEAD; nếu HEAD lỗi/không đủ metadata thì mở GET chỉ đọc headers rồi drop ngay (không tải body).
+    let head_info: Option<(String, String, Option<String>)> = (|| {
+        let resp = client.head(fshare_url).send().ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if is_html_content_type(ct.as_deref()) {
+            return None;
+        }
+        let cd = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let final_url = resp.url().as_str().to_string();
+        let fname = extract_filename_from_cd_or_url(cd.as_deref(), &final_url)?;
+        let ver = extract_version_from_text(&fname)?;
+        Some((fname, ver, ct))
+    })();
+
+    let (filename, version, content_type) = if let Some(found) = head_info {
+        found
+    } else {
+        send_log(
+            tx,
+            LogLevel::Info,
+            format!("[Cổng Thuế] {name}: HEAD chưa đủ thông tin, đang đọc header bằng GET (không tải nội dung)..."),
+        );
+        let resp = client
+            .get(fshare_url)
+            .send()
+            .map_err(|e| format!("{name}: Lỗi kết nối khi kiểm tra link Fshare ({fshare_url}): {e}"))?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let cd = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let final_url = resp.url().as_str().to_string();
+        // Đóng luồng ngay lập tức, tuyệt đối không tải body
+        drop(resp);
+
+        if !status.is_success() {
+            return Err(format!(
+                "{name}: Link Fshare trả về HTTP {status} ({fshare_url})."
+            ));
+        }
+        if is_html_content_type(ct.as_deref()) {
+            return Err(format!(
+                "{name}: Link Fshare ({fshare_url}) trả về trang HTML thay vì tệp cài đặt trực tiếp."
+            ));
+        }
+        let fname = extract_filename_from_cd_or_url(cd.as_deref(), &final_url).ok_or_else(|| {
+            format!("{name}: Không đọc được tên tệp từ header/URL cuối của Fshare.")
+        })?;
+        let ver = extract_version_from_text(&fname).ok_or_else(|| {
+            format!("{name}: Không tách được số phiên bản từ tên tệp '{fname}'.")
+        })?;
+        (fname, ver, ct)
+    };
+
+    let package_type = infer_package_type(&filename, content_type.as_deref())
+        .unwrap_or_else(|| "rar".to_string());
+
+    Ok(GdtToolInfo {
+        kind,
+        version,
+        download_url: fshare_url.to_string(),
+        package_type,
+        filename,
+    })
+}
+
+/// Kiểm tra trực tiếp phiên bản và link tải mới nhất của HTKK & iTaxViewer từ Cổng Dịch vụ công Thuế.
+pub fn check_gdt_portal(tx: &Sender<WorkerEvent>) -> Result<Vec<GdtToolInfo>, String> {
+    send_log(
+        tx,
+        LogLevel::Info,
+        format!("[Cổng Thuế] Đang kết nối tới {GDT_HELP_URL}..."),
+    );
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("TaxUpdater/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Không thể khởi tạo HTTP client: {e}"))?;
+
+    let resp = client
+        .get(GDT_HELP_URL)
+        .send()
+        .map_err(|e| format!("Không thể kết nối tới Cổng Dịch vụ công Thuế: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Cổng Dịch vụ công Thuế trả về mã lỗi HTTP {}.",
+            resp.status()
+        ));
+    }
+
+    let html = resp
+        .text()
+        .map_err(|e| format!("Không thể đọc HTML từ Cổng Dịch vụ công Thuế: {e}"))?;
+
+    let links = parse_gdt_portal_links(&html);
+    if links.is_empty() {
+        return Err(
+            "Không tìm thấy liên kết 'Phần mềm HTKK' hoặc 'iTaxViewer' trên trang Cổng Dịch vụ công Thuế (có thể trang đã đổi cấu trúc HTML)."
+                .to_string(),
+        );
+    }
+
+    let mut results = Vec::new();
+    let mut warnings = Vec::new();
+
+    for (kind, url) in links {
+        let name = kind.display_name();
+        send_log(
+            tx,
+            LogLevel::Info,
+            format!("[Cổng Thuế] Phát hiện link {name}: {url}. Đang đọc tên tệp & phiên bản..."),
+        );
+        match probe_fshare_metadata(&client, kind, &url, tx) {
+            Ok(info) => {
+                send_log(
+                    tx,
+                    LogLevel::Success,
+                    format!(
+                        "[Cổng Thuế] {name}: v{} ({}, tệp: {})",
+                        info.version,
+                        info.package_type.to_uppercase(),
+                        info.filename
+                    ),
+                );
+                results.push(info);
+            }
+            Err(e) => {
+                send_log(tx, LogLevel::Warning, format!("[Cổng Thuế] {e}"));
+                warnings.push(e);
+            }
+        }
+    }
+
+    if results.is_empty() {
+        return Err(warnings.join(" | "));
+    }
+
+    Ok(results)
 }
 
 fn format_html_download_error(url: &str, detail: &str) -> String {
@@ -1630,6 +2131,178 @@ pub fn install_or_update_tool(
     install_or_update_tool_with_options(kind, tool, false, tx).map_err(|e| e.to_string())
 }
 
+/// Cài đặt trực tiếp từ Cổng Dịch vụ công Thuế (chưa có SHA-256 trên manifest.json).
+/// Bắt buộc giữ nguyên toàn bộ rào chắn an toàn: chặn HTML, kiểm tra dung lượng > 1 MB,
+/// kiểm tra magic bytes ZIP/RAR4/RAR5, và GIẢI NÉN THỬ THÀNH CÔNG 100% VÀO THƯ MỤC TẠM
+/// TRƯỚC KHI sao lưu DataFiles -> gỡ bản cũ -> cài bản mới -> khôi phục & đối chiếu DataFiles.
+pub fn install_direct_from_gdt_with_options(
+    gdt: &GdtToolInfo,
+    allow_skip_backup: bool,
+    tx: &Sender<WorkerEvent>,
+) -> Result<(), ToolOpError> {
+    let kind = gdt.kind;
+    let name = kind.display_name();
+    send_log(
+        tx,
+        LogLevel::Warning,
+        format!(
+            "=== Cài đặt trực tiếp {name} v{} từ Cổng Thuế (chưa có SHA-256 đối chiếu trên manifest.json) ===",
+            gdt.version
+        ),
+    );
+
+    let work_dir = temp_work_dir().map_err(ToolOpError::Failed)?;
+    let pkg_type = gdt.package_type.trim().to_lowercase();
+    let download_ext = if pkg_type == "rar" { "rar" } else { "zip" };
+    let downloaded_path = work_dir.join(format!("{name}_gdt_{}.{download_ext}", gdt.version));
+    let stage = format!("Đang tải {name} v{} từ Cổng Thuế", gdt.version);
+
+    // Bước 1: Tải xuống (chặn HTML trong Content-Type và nội dung đầu tệp)
+    download_file(&gdt.download_url, &downloaded_path, &stage, tx)
+        .map_err(ToolOpError::Failed)?;
+
+    // Bước 2: Kiểm tra dung lượng thực tế (> 1 MB)
+    let file_size = fs::metadata(&downloaded_path)
+        .map_err(|e| ToolOpError::Failed(format!("Không thể kiểm tra kích thước tệp đã tải: {e}")))?
+        .len();
+    if file_size <= MIN_INSTALLER_SIZE_BYTES {
+        let _ = fs::remove_file(&downloaded_path);
+        return Err(ToolOpError::Failed(format!(
+            "Lỗi an toàn: Tệp tải về cho {name} quá nhỏ ({file_size} bytes <= 1 MB). Đã hủy và xóa tệp tạm."
+        )));
+    }
+    send_log(
+        tx,
+        LogLevel::Success,
+        format!(
+            "Kiểm tra kích thước tệp hợp lệ: {:.2} MB (> 1 MB).",
+            file_size as f64 / (1024.0 * 1024.0)
+        ),
+    );
+
+    // Bước 3: Kiểm tra magic bytes ZIP / RAR4 / RAR5
+    let fmt = detect_archive_format(&downloaded_path)
+        .map_err(ToolOpError::Failed)?
+        .ok_or_else(|| {
+            let _ = fs::remove_file(&downloaded_path);
+            ToolOpError::Failed(format!(
+                "Lỗi an toàn: Tệp tải về cho {name} không có chữ ký định dạng ZIP / RAR4 / RAR5 hợp lệ. Đã hủy và xóa tệp tạm."
+            ))
+        })?;
+    send_log(
+        tx,
+        LogLevel::Success,
+        format!("Kiểm tra magic bytes hợp lệ: {}.", fmt.label()),
+    );
+
+    // Bước 4: Giải nén thử thành công 100% vào thư mục tạm TRƯỚC KHI đụng tới bản đang cài / DataFiles
+    let extract_dir = work_dir.join(format!("{name}_gdt_extracted"));
+    let _ = tx.send(WorkerEvent::Progress {
+        downloaded: 1,
+        total: Some(1),
+        stage: format!("Đang kiểm tra & giải nén thử {name} v{}...", gdt.version),
+    });
+    let extract_res = match fmt {
+        ArchiveFormat::Zip => extract_zip(&downloaded_path, &extract_dir, tx),
+        ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => extract_rar(&downloaded_path, &extract_dir, tx),
+    };
+    if let Err(e) = extract_res {
+        let _ = fs::remove_dir_all(&extract_dir);
+        let _ = fs::remove_file(&downloaded_path);
+        return Err(ToolOpError::Failed(format!(
+            "Giải nén thử thất bại ({e}). Chưa gỡ bản cũ và chưa thay đổi DataFiles."
+        )));
+    }
+
+    let installer_keyword = if kind == ToolKind::Htkk {
+        Some("setup")
+    } else {
+        None
+    };
+    let installer_path = find_installer(&extract_dir, installer_keyword, Some(name)).ok_or_else(|| {
+        let _ = fs::remove_dir_all(&extract_dir);
+        let _ = fs::remove_file(&downloaded_path);
+        ToolOpError::Failed(format!(
+            "Không tìm thấy bộ cài (.exe/.msi) hợp lệ trong gói {} của {name}. Chưa gỡ bản cũ và chưa thay đổi DataFiles.",
+            fmt.label()
+        ))
+    })?;
+    send_log(
+        tx,
+        LogLevel::Success,
+        format!(
+            "Đã giải nén thử thành công 100% và xác định bộ cài: {}",
+            installer_path.display()
+        ),
+    );
+
+    // Bước 5: Chỉ SAU KHI giải nén thử 100% thành công mới sao lưu DataFiles -> gỡ bản cũ -> cài bản mới -> khôi phục & đối chiếu
+    let old_info = detect_installed_tool(kind);
+    let mut htkk_backup_dir: Option<PathBuf> = None;
+
+    if kind == ToolKind::Htkk {
+        htkk_backup_dir = backup_htkk_datafiles_checked(&old_info, allow_skip_backup, tx)?;
+    }
+
+    if old_info.installed
+        && (old_info.quiet_uninstall_string.is_some() || old_info.uninstall_string.is_some())
+    {
+        let _ = tx.send(WorkerEvent::Progress {
+            downloaded: 1,
+            total: Some(1),
+            stage: format!("Đang gỡ {name} phiên bản cũ..."),
+        });
+        run_uninstall_command(kind, &old_info, true, &[], tx).map_err(ToolOpError::Failed)?;
+    } else {
+        close_tool_processes(kind, tx);
+    }
+
+    let _ = tx.send(WorkerEvent::Progress {
+        downloaded: 1,
+        total: Some(1),
+        stage: format!("Đang cài đặt {name} v{}...", gdt.version),
+    });
+
+    let silent_args: Vec<String> = if kind == ToolKind::Htkk {
+        vec!["/SILENT".to_string()]
+    } else {
+        Vec::new()
+    };
+    run_installer(kind, &gdt.version, &installer_path, &silent_args, tx)
+        .map_err(ToolOpError::Failed)?;
+
+    if kind == ToolKind::Htkk {
+        let htkk_pre = detect_installed_tool(ToolKind::Htkk);
+        let restore_src = htkk_backup_dir
+            .or_else(|| find_latest_backup_dir(Path::new(HTKK_BACKUP_ROOT)));
+        if let Some(bak_dir) = restore_src {
+            let target_dir = resolve_htkk_target_datafiles_dir(Some(&htkk_pre));
+            restore_datafiles_from_backup(&bak_dir, &target_dir, Some(tx))
+                .map_err(ToolOpError::Failed)?;
+        }
+        let install_dir = htkk_pre
+            .install_location
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| {
+                resolve_htkk_target_datafiles_dir(Some(&htkk_pre))
+                    .parent()
+                    .map(Path::to_path_buf)
+            });
+        if let Some(dir) = install_dir {
+            if let Err(e) = sync_htkk_app_scheduler_version(&dir, &gdt.version, Some(tx)) {
+                send_log(tx, LogLevel::Warning, e);
+            }
+        }
+    }
+
+    let htkk = detect_installed_tool(ToolKind::Htkk);
+    let itaxviewer = detect_installed_tool(ToolKind::ITaxViewer);
+    let _ = tx.send(WorkerEvent::InstalledRefreshed { htkk, itaxviewer });
+
+    Ok(())
+}
+
 pub fn uninstall_tool_with_options(
     kind: ToolKind,
     info: &InstalledToolInfo,
@@ -2230,5 +2903,97 @@ mod tests {
         assert_eq!(fs::read(&exe_path).unwrap(), b"MZ-new-tax-updater-binary");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_gdt_portal_links() {
+        let sample_html = r#"
+        <div class="link-container">
+            <a href="https://www.fshare.vn/file/UR4VWJPQAWHC" target="_blank" class="link-item">
+                <div><img src="/tthc/images/download.svg" class="link-icon"></div>
+                <div>
+                    <div class="link-text labelTitle">Phần mềm HTKK_DLL</div>
+                    <div class="link-description labelTitle">Phần mềm hỗ trợ kê khai dành cho NNT có dữ liệu lớn</div>
+                </div>
+            </a>
+            <a href="https://www.fshare.vn/file/Q6BRPYH7AJL4" target="_blank" class="link-item">
+                <div><img src="/tthc/images/download.svg" class="link-icon"></div>
+                <div>
+                    <div class="link-text labelTitle">iTaxViewer_DLL</div>
+                    <div class="link-description labelTitle">Ứng dung đọc hồ sơ thuế XML dành cho tờ khai có dung lượng lớn</div>
+                </div>
+            </a>
+            <a href="https://www.fshare.vn/file/ZBBBFVUF8M4H" target="_blank" class="link-item">
+                <div><img src="/tthc/images/download.svg" class="link-icon"></div>
+                <div>
+                    <div class="link-text labelTitle">CT SigningHub</div>
+                    <div class="link-description labelTitle">Phần mềm hỗ trợ ký điện tử CT SigningHub</div>
+                </div>
+            </a>
+            <a href="https://www.fshare.vn/file/ZBCI65TIS8F8" target="_blank" class="link-item">
+                <div><img src="/tthc/images/download.svg" class="link-icon"></div>
+                <div>
+                    <div class="link-text labelTitle">Phần mềm HTKK</div>
+                    <div class="link-description labelTitle">Phần mềm hỗ trợ kê khai</div>
+                </div>
+            </a>
+            <a class="link-item" href="https://www.fshare.vn/file/IGEEHZB7TBQI" target="_blank">
+                <div>
+                    <div class="link-text labelTitle">eSigner</div>
+                </div>
+            </a>
+            <a class="link-item" href="https://www.fshare.vn/file/QVVKWINDP32Q" target="_blank">
+                <div>
+                    <div class="link-text labelTitle">iTaxViewer</div>
+                    <div class="link-description labelTitle">Ứng dụng đọc hồ sơ thuế XML</div>
+                </div>
+            </a>
+        </div>
+        "#;
+
+        let links = parse_gdt_portal_links(sample_html);
+        assert_eq!(
+            links,
+            vec![
+                (
+                    ToolKind::Htkk,
+                    "https://www.fshare.vn/file/ZBCI65TIS8F8".to_string()
+                ),
+                (
+                    ToolKind::ITaxViewer,
+                    "https://www.fshare.vn/file/QVVKWINDP32Q".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extract_filename_and_version() {
+        let f1 = extract_filename_from_cd_or_url(
+            Some(r#"attachment; filename="HTKK_5.8.9_signed.rar""#),
+            "https://download034.fshare.vn/dl/abc/ignored.bin",
+        )
+        .unwrap();
+        assert_eq!(f1, "HTKK_5.8.9_signed.rar");
+        assert_eq!(extract_version_from_text(&f1).as_deref(), Some("5.8.9"));
+        assert_eq!(infer_package_type(&f1, None).as_deref(), Some("rar"));
+
+        let f2 = extract_filename_from_cd_or_url(
+            Some("attachment; filename*=UTF-8''iTaxViewer2.9.6.zip"),
+            "https://download042.fshare.vn/dl/xyz",
+        )
+        .unwrap();
+        assert_eq!(f2, "iTaxViewer2.9.6.zip");
+        assert_eq!(extract_version_from_text(&f2).as_deref(), Some("2.9.6"));
+        assert_eq!(infer_package_type(&f2, None).as_deref(), Some("zip"));
+
+        let f3 = extract_filename_from_cd_or_url(
+            None,
+            "https://download042.fshare.vn/dl/token/iTaxViewer%202.9.6.zip?foo=1",
+        )
+        .unwrap();
+        assert_eq!(f3, "iTaxViewer 2.9.6.zip");
+        assert_eq!(extract_version_from_text(&f3).as_deref(), Some("2.9.6"));
+        assert_eq!(extract_version_from_text("installer_no_ver.exe"), None);
     }
 }

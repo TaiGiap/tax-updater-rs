@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tự động kiểm tra trang Tổng cục Thuế (GDT) bằng Playwright để cập nhật manifest.json và SHA-256."""
+"""Tự động kiểm tra trang Tổng cục Thuế (GDT) bằng HTTP thuần (requests + BeautifulSoup)
+để cập nhật manifest.json và SHA-256."""
 
 from __future__ import annotations
 
@@ -15,7 +16,6 @@ from urllib.parse import unquote, urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from playwright.sync_api import BrowserContext, sync_playwright
 
 GDT_URL = "https://dichvucong.gdt.gov.vn/tthc/homelogin/trogiup/views"
 MANIFEST_PATH = Path(__file__).resolve().parents[2] / "manifest.json"
@@ -59,43 +59,34 @@ def find_gdt_links(html: str) -> tuple[Optional[str], Optional[str]]:
     htkk_url: Optional[str] = None
     itax_url: Optional[str] = None
 
-    for a in soup.find_all("a", href=True):
+    for a in soup.select("a.link-item[href]"):
         href = a["href"].strip()
         if "fshare.vn" not in href.lower():
             continue
 
-        link_text = a.get_text(" ", strip=True)
-        parent_tr = a.find_parent("tr")
-        context_text = (
-            parent_tr.get_text(" ", strip=True)
-            if parent_tr is not None
-            else (a.parent.get_text(" ", strip=True) if a.parent else link_text)
-        )
-        combined = f"{link_text} {context_text} {href}".lower()
-
-        # Tuyệt đối loại bỏ các gói DLL
-        if "dll" in combined:
+        title_div = a.select_one("div.link-text.labelTitle") or a.select_one("div.link-text")
+        if title_div is None:
             continue
 
-        if htkk_url is None and ("htkk" in combined or "hỗ trợ kê khai" in combined):
+        title = " ".join(title_div.get_text(" ", strip=True).split())
+        title_lower = title.lower()
+
+        # Tuyệt đối loại bỏ các gói DLL và các công cụ khác
+        if "dll" in title_lower:
+            continue
+
+        if htkk_url is None and title_lower == "phần mềm htkk":
             htkk_url = href
-        elif itax_url is None and ("itaxviewer" in combined or "itax viewer" in combined):
+        elif itax_url is None and title_lower == "itaxviewer":
             itax_url = href
 
     return htkk_url, itax_url
 
 
-def fetch_gdt_html_playwright(context: BrowserContext) -> str:
-    page = context.new_page()
-    try:
-        page.goto(GDT_URL, wait_until="domcontentloaded", timeout=45000)
-        try:
-            page.wait_for_selector("a[href*='fshare.vn']", timeout=15000)
-        except Exception:
-            page.wait_for_timeout(3000)
-        return page.content()
-    finally:
-        page.close()
+def fetch_gdt_html() -> str:
+    resp = requests.get(GDT_URL, headers={"User-Agent": USER_AGENT}, timeout=30)
+    resp.raise_for_status()
+    return resp.text
 
 
 def extract_filename(resp: requests.Response, fallback_url: str) -> str:
@@ -113,7 +104,18 @@ def extract_filename(resp: requests.Response, fallback_url: str) -> str:
     return name or "installer.bin"
 
 
-def inspect_downloaded_file(file_path: Path, filename: str, tool_label: str) -> tuple[str, str, str, Optional[str]]:
+def detect_package_type_from_magic(header: bytes, filename: str) -> Optional[str]:
+    if header.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return "zip"
+    if header.startswith((b"Rar!\x1a\x07\x01\x00", b"Rar!\x1a\x07\x00")):
+        return "rar"
+    ext = Path(filename).suffix.lower().lstrip(".")
+    return ext if ext in {"zip", "rar", "exe", "msi"} else None
+
+
+def inspect_downloaded_file(
+    file_path: Path, filename: str, tool_label: str
+) -> tuple[str, str, str, Optional[str]]:
     size = file_path.stat().st_size
     if size <= MIN_VALID_SIZE_BYTES:
         raise RuntimeError(
@@ -128,6 +130,7 @@ def inspect_downloaded_file(file_path: Path, filename: str, tool_label: str) -> 
             raise RuntimeError(
                 f"{tool_label}: Nội dung tải về là trang HTML thay vì tệp cài đặt."
             )
+        pkg_type = detect_package_type_from_magic(head, filename)
         hasher.update(head)
         while True:
             chunk = f.read(64 * 1024)
@@ -141,14 +144,14 @@ def inspect_downloaded_file(file_path: Path, filename: str, tool_label: str) -> 
             f"{tool_label}: Không tách được số phiên bản từ tên tệp '{filename}'."
         )
 
-    ext = Path(filename).suffix.lower().lstrip(".")
-    pkg_type = ext if ext in {"zip", "rar", "exe", "msi"} else None
     return ver_match.group(0), filename, hasher.hexdigest(), pkg_type
 
 
 def download_direct(url: str, tool_label: str) -> tuple[str, str, str, Optional[str]]:
     headers = {"User-Agent": USER_AGENT}
-    with requests.get(url, headers=headers, stream=True, timeout=60, allow_redirects=True) as resp:
+    with requests.get(
+        url, headers=headers, stream=True, timeout=60, allow_redirects=True
+    ) as resp:
         resp.raise_for_status()
         ct = (resp.headers.get("Content-Type") or "").lower()
         if "text/html" in ct or "application/xhtml" in ct:
@@ -166,43 +169,6 @@ def download_direct(url: str, tool_label: str) -> tuple[str, str, str, Optional[
             return inspect_downloaded_file(tmp_file, filename, tool_label)
 
 
-def download_via_playwright(
-    context: BrowserContext, url: str, tool_label: str
-) -> tuple[str, str, str, Optional[str]]:
-    page = context.new_page()
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(2000)
-
-        body_lower = page.content().lower()
-        if any(
-            marker in body_lower
-            for marker in ("recaptcha", "hcaptcha", "cf-turnstile", "captcha")
-        ):
-            raise RuntimeError(
-                f"{tool_label}: Trang Fshare yêu cầu xác minh CAPTCHA, không thể tải tự động."
-            )
-
-        slow_btn = page.locator(
-            "button:has-text('Tải chậm'), a:has-text('Tải chậm'), button:has-text('Tải xuống miễn phí')"
-        ).first
-        if slow_btn.count() == 0:
-            raise RuntimeError(
-                f"{tool_label}: Không tìm thấy nút tải xuống miễn phí trên trang Fshare."
-            )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with page.expect_download(timeout=120000) as dl_info:
-                slow_btn.click()
-            dl = dl_info.value
-            filename = dl.suggested_filename or "installer.bin"
-            dest = Path(tmpdir) / filename
-            dl.save_as(dest)
-            return inspect_downloaded_file(dest, filename, tool_label)
-    finally:
-        page.close()
-
-
 def main() -> int:
     if not MANIFEST_PATH.is_file():
         print(f"Không tìm thấy {MANIFEST_PATH}", file=sys.stderr)
@@ -210,104 +176,81 @@ def main() -> int:
 
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            ignore_https_errors=True,
-            accept_downloads=True,
-            user_agent=USER_AGENT,
+    try:
+        gdt_html = fetch_gdt_html()
+        htkk_url, itax_url = find_gdt_links(gdt_html)
+    except Exception as exc:
+        msg = f"Không thể truy cập hoặc phân tích trang GDT ({GDT_URL}): {exc}"
+        print(msg, file=sys.stderr)
+        set_github_output(
+            {
+                "changed": "false",
+                "alert_needed": "true",
+                "alert_title": "[Auto-Update] Không thể đọc liên kết tải từ trang Tổng cục Thuế",
+                "alert_body": msg,
+            }
         )
+        return 0
+
+    if not htkk_url or not itax_url:
+        msg = (
+            "Không tìm thấy đủ liên kết Fshare cho HTKK và iTaxViewer trên trang GDT "
+            f"(HTKK={htkk_url}, iTaxViewer={itax_url})."
+        )
+        print(msg, file=sys.stderr)
+        set_github_output(
+            {
+                "changed": "false",
+                "alert_needed": "true",
+                "alert_title": "[Auto-Update] Trang GDT thay đổi cấu trúc - không tìm thấy link HTKK/iTaxViewer",
+                "alert_body": msg,
+            }
+        )
+        return 0
+
+    print(f"Link GDT tìm thấy -> HTKK: {htkk_url} | iTaxViewer: {itax_url}")
+
+    cur_htkk = manifest.get("htkk", {})
+    cur_itax = manifest.get("itaxviewer", {})
+
+    same_urls = (
+        cur_htkk.get("download_url") == htkk_url
+        and cur_itax.get("download_url") == itax_url
+    )
+    valid_hashes = is_valid_real_sha256(cur_htkk.get("sha256", "")) and is_valid_real_sha256(
+        cur_itax.get("sha256", "")
+    )
+
+    if same_urls and valid_hashes:
+        print("Không có thay đổi mới (URL và SHA-256 đều đã hợp lệ).")
+        set_github_output({"changed": "false", "alert_needed": "false"})
+        return 0
+
+    errors: list[str] = []
+    updated = False
+
+    targets = [
+        ("htkk", "HTKK", htkk_url, cur_htkk),
+        ("itaxviewer", "iTaxViewer", itax_url, cur_itax),
+    ]
+    for _key, label, new_url, section in targets:
+        needs_refresh = (section.get("download_url") != new_url) or (
+            not is_valid_real_sha256(section.get("sha256", ""))
+        )
+        if not needs_refresh:
+            continue
 
         try:
-            gdt_html = fetch_gdt_html_playwright(context)
-            htkk_url, itax_url = find_gdt_links(gdt_html)
+            ver, fname, sha256, pkg_type = download_direct(new_url, label)
+            section["version"] = ver
+            section["download_url"] = new_url
+            section["sha256"] = sha256
+            if pkg_type:
+                section["package_type"] = pkg_type
+            updated = True
+            print(f"Đã cập nhật {label}: v{ver} ({fname}, pkg={pkg_type}, sha256={sha256})")
         except Exception as exc:
-            browser.close()
-            msg = f"Không thể truy cập hoặc phân tích trang GDT bằng Playwright ({GDT_URL}): {exc}"
-            print(msg, file=sys.stderr)
-            set_github_output(
-                {
-                    "changed": "false",
-                    "alert_needed": "true",
-                    "alert_title": "[Auto-Update] Không thể đọc liên kết tải từ trang Tổng cục Thuế",
-                    "alert_body": msg,
-                }
-            )
-            return 0
-
-        if not htkk_url or not itax_url:
-            browser.close()
-            msg = (
-                "Không tìm thấy đủ liên kết Fshare cho HTKK và iTaxViewer trên trang GDT "
-                f"(HTKK={htkk_url}, iTaxViewer={itax_url})."
-            )
-            print(msg, file=sys.stderr)
-            set_github_output(
-                {
-                    "changed": "false",
-                    "alert_needed": "true",
-                    "alert_title": "[Auto-Update] Trang GDT thay đổi cấu trúc - không tìm thấy link HTKK/iTaxViewer",
-                    "alert_body": msg,
-                }
-            )
-            return 0
-
-        print(f"Link GDT tìm thấy -> HTKK: {htkk_url} | iTaxViewer: {itax_url}")
-
-        cur_htkk = manifest.get("htkk", {})
-        cur_itax = manifest.get("itaxviewer", {})
-
-        same_urls = (
-            cur_htkk.get("download_url") == htkk_url
-            and cur_itax.get("download_url") == itax_url
-        )
-        valid_hashes = is_valid_real_sha256(cur_htkk.get("sha256", "")) and is_valid_real_sha256(
-            cur_itax.get("sha256", "")
-        )
-
-        if same_urls and valid_hashes:
-            browser.close()
-            print("Không có thay đổi mới (URL và SHA-256 đều đã hợp lệ).")
-            set_github_output({"changed": "false", "alert_needed": "false"})
-            return 0
-
-        errors: list[str] = []
-        updated = False
-
-        targets = [
-            ("htkk", "HTKK", htkk_url, cur_htkk),
-            ("itaxviewer", "iTaxViewer", itax_url, cur_itax),
-        ]
-        for _key, label, new_url, section in targets:
-            needs_refresh = (section.get("download_url") != new_url) or (
-                not is_valid_real_sha256(section.get("sha256", ""))
-            )
-            if not needs_refresh:
-                continue
-
-            try:
-                try:
-                    ver, fname, sha256, pkg_type = download_direct(new_url, label)
-                except Exception as direct_err:
-                    print(
-                        f"{label}: Tải trực tiếp không thành công ({direct_err}), thử tải qua Playwright...",
-                        file=sys.stderr,
-                    )
-                    ver, fname, sha256, pkg_type = download_via_playwright(
-                        context, new_url, label
-                    )
-
-                section["version"] = ver
-                section["download_url"] = new_url
-                section["sha256"] = sha256
-                if pkg_type:
-                    section["package_type"] = pkg_type
-                updated = True
-                print(f"Đã cập nhật {label}: v{ver} ({fname}, sha256={sha256})")
-            except Exception as exc:
-                errors.append(f"- **{label}** (`{new_url}`): {exc}")
-
-        browser.close()
+            errors.append(f"- **{label}** (`{new_url}`): {exc}")
 
     if updated:
         MANIFEST_PATH.write_text(
