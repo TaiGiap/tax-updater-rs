@@ -5,18 +5,18 @@
     "sha256": "b6df53a1f63dfc7b52718099e5726e2509f4af4f8eb740afe5b1b8c67db1252a"
   },
   "htkk": {
-    "version": "5.8.7",
-    "download_url": "https://www.fshare.vn/file/8EYFX5K72FPX",
+    "version": "5.8.9",
+    "download_url": "https://www.fshare.vn/file/ZBCI65TIS8F8",
     "package_type": "rar",
-    "sha256": "a15631b836b3511741d33fac76d7a42d0461fadd90d19f82a1338b5ac372cb5e",
+    "sha256": "39dd5b0b3a8dc8dc28b4d8c81f8ae1db36c6470ba4a0d05f2bd85349b3329505",
     "installer_keyword": "setup",
     "silent_args": ["/SILENT"]
   },
   "itaxviewer": {
-    "version": "2.9.3",
-    "download_url": "https://www.fshare.vn/file/NVAEX82A26CX",
+    "version": "2.9.6",
+    "download_url": "https://www.fshare.vn/file/QVVKWINDP32Q",
     "package_type": "zip",
-    "sha256": "5b77002999d7ace21a5d2da3a56310ed2bf408ada1455fe0797b0c14ac72998e",
+    "sha256": "789fdd629a3f4c947aaf4ee4c83ee63bb129df4751132f98369a96f2099acdf5",
     "silent_args": []
   }
 }
