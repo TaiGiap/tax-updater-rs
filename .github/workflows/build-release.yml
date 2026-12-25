@@ -70,3 +70,62 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/tax_updater-windows-x86.zip
+
+      - name: Auto-update app version and SHA-256 in manifest.json (on tag v*.*.*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = $env:TAG_NAME
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            Write-Host "Tag '$tag' does not match v*.*.*, skipping manifest.json update."
+            exit 0
+          }
+          $zipPath = "dist\tax_updater-windows-x86.zip"
+          if (-not (Test-Path $zipPath)) {
+            throw "Release archive not found: $zipPath"
+          }
+          $sha256 = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLower()
+          $version = $tag.Substring(1)
+          $downloadUrl = "https://github.com/$($env:GH_REPO)/releases/download/$tag/tax_updater-windows-x86.zip"
+          Write-Host "Updating manifest.json app -> version=$version sha256=$sha256"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+
+          $env:NEW_APP_VERSION = $version
+          $env:NEW_APP_URL = $downloadUrl
+          $env:NEW_APP_SHA256 = $sha256
+          @'
+          import json, os, pathlib
+          p = pathlib.Path("manifest.json")
+          d = json.loads(p.read_text(encoding="utf-8"))
+          d["app"]["version"] = os.environ["NEW_APP_VERSION"]
+          d["app"]["download_url"] = os.environ["NEW_APP_URL"]
+          d["app"]["sha256"] = os.environ["NEW_APP_SHA256"]
+          txt = json.dumps(d, indent=2, ensure_ascii=False) + "\n"
+          json.loads(txt)
+          p.write_text(txt, encoding="utf-8")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Failed to update manifest.json" }
+
+          git add manifest.json
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "manifest.json already up to date, nothing to commit."
+            exit 0
+          }
+          git commit -m "chore(manifest): auto-update app release $tag and sha256 [skip ci]"
+          if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
+          git push origin main
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Push rejected, retrying after pull --rebase..."
+            git pull --rebase origin main
+            if ($LASTEXITCODE -ne 0) { throw "git pull --rebase failed" }
+            git push origin main
+            if ($LASTEXITCODE -ne 0) { throw "git push retry failed" }
+          }

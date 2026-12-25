@@ -205,7 +205,7 @@ fn scan_hive(hive: HKEY, hive_label: &str, kind: ToolKind) -> Option<InstalledTo
     None
 }
 
-fn fallback_paths(kind: ToolKind) -> &'static [&'static str] {
+pub fn fallback_paths(kind: ToolKind) -> &'static [&'static str] {
     match kind {
         ToolKind::Htkk => &[
             r"C:\Program Files (x86)\HTKK",

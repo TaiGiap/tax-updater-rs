@@ -3,8 +3,8 @@ use crate::models::{
     ToolManifest, WorkerEvent, GDT_HELP_URL,
 };
 use crate::registry::{
-    decode_xml_bytes, detect_installed_tool, find_htkk_datafiles_dir_with_checked,
-    resolve_htkk_target_datafiles_dir,
+    decode_xml_bytes, detect_installed_tool, fallback_paths,
+    find_htkk_datafiles_dir_with_checked, resolve_htkk_target_datafiles_dir,
 };
 use chrono::Local;
 use reqwest::blocking::Client;
@@ -1142,7 +1142,7 @@ fn is_tool_at_least_version(kind: ToolKind, target_version: &str) -> bool {
     }
     match info.version.as_deref() {
         Some(v) => compare_versions(v, target_version) != Ordering::Less,
-        None => true,
+        None => false,
     }
 }
 
@@ -1175,7 +1175,7 @@ fn run_installer(
     installer_path: &Path,
     silent_args: &[String],
     tx: &Sender<WorkerEvent>,
-) -> Result<(), String> {
+) -> Result<Option<i32>, String> {
     let ext = installer_path
         .extension()
         .and_then(|s| s.to_str())
@@ -1203,10 +1203,10 @@ fn run_installer(
         if code == Some(0) {
             send_log(
                 tx,
-                LogLevel::Success,
-                "Cài đặt im lặng hoàn tất thành công (mã thoát: 0).",
+                LogLevel::Info,
+                "Tiến trình cài đặt im lặng đã kết thúc (mã thoát: 0). Đang quét lại để xác minh phiên bản...",
             );
-            return Ok(());
+            return Ok(code);
         }
 
         if is_tool_at_least_version(kind, target_version) {
@@ -1214,11 +1214,11 @@ fn run_installer(
                 tx,
                 LogLevel::Warning,
                 format!(
-                    "Trình cài đặt kết thúc với mã {code:?}, nhưng đã phát hiện {} đạt phiên bản mục tiêu v{target_version}.",
+                    "Trình cài đặt kết thúc với mã {code:?}, nhưng quét lại thấy {} đạt phiên bản mục tiêu v{target_version}.",
                     kind.display_name()
                 ),
             );
-            return Ok(());
+            return Ok(code);
         }
 
         send_log(
@@ -1244,12 +1244,12 @@ fn run_installer(
     if fallback_code == Some(0) || is_tool_at_least_version(kind, target_version) {
         send_log(
             tx,
-            LogLevel::Success,
+            LogLevel::Info,
             format!(
-                "Cài đặt chế độ bình thường hoàn tất (mã thoát: {fallback_code:?})."
+                "Tiến trình cài đặt chế độ bình thường đã kết thúc (mã thoát: {fallback_code:?}). Đang quét lại để xác minh phiên bản..."
             ),
         );
-        Ok(())
+        Ok(fallback_code)
     } else {
         Err(format!(
             "Trình cài đặt kết thúc với mã lỗi: {fallback_code:?} và chưa phát hiện {} v{target_version} trên máy.",
@@ -1456,7 +1456,8 @@ pub fn backup_datafiles_to_root(
     Ok(Some(backup_dir))
 }
 
-/// Tìm thư mục backup mới nhất trong `backup_root`.
+/// Tìm thư mục backup mới nhất trong `backup_root` (chỉ dùng trong unit test; production tuyệt đối không lấy lại backup cũ).
+#[cfg(test)]
 pub fn find_latest_backup_dir(backup_root: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(backup_root).ok()?;
     let mut dirs: Vec<PathBuf> = entries
@@ -1623,41 +1624,196 @@ fn backup_htkk_datafiles_checked(
         .map_err(ToolOpError::Failed)
 }
 
-fn close_tool_processes(kind: ToolKind, tx: &Sender<WorkerEvent>) {
-    let exe_names: &[&str] = match kind {
-        ToolKind::Htkk => &["HTKK.exe"],
-        ToolKind::ITaxViewer => &["iTaxViewer.exe", "javaw.exe"],
+/// Chuẩn hóa đường dẫn Windows để so sánh tiền tố thư mục (không phân biệt hoa/thường, bỏ tiền tố `\\?\`).
+pub fn normalize_windows_path_for_prefix(path: &str) -> String {
+    let normalized = path
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_lowercase();
+    let stripped = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    stripped.trim_end_matches('\\').to_string()
+}
+
+/// Kiểm tra đường dẫn tệp thực thi của tiến trình có nằm BÊN TRONG một trong các thư mục cài đặt mục tiêu hay không.
+/// Đảm bảo biên thư mục chính xác (vd `C:\iTax Viewer\` không khớp nhầm `C:\iTax Viewer Extra\`).
+pub fn is_process_target_in_dirs(exe_path: &str, target_dirs: &[PathBuf]) -> bool {
+    let norm_exe = normalize_windows_path_for_prefix(exe_path);
+    if norm_exe.is_empty() {
+        return false;
+    }
+    target_dirs.iter().any(|dir| {
+        let norm_dir = normalize_windows_path_for_prefix(&dir.to_string_lossy());
+        if norm_dir.is_empty() {
+            return false;
+        }
+        let prefix = format!("{norm_dir}\\");
+        norm_exe.starts_with(&prefix)
+    })
+}
+
+fn candidate_process_names(kind: ToolKind) -> &'static [&'static str] {
+    match kind {
+        ToolKind::Htkk => &["htkk.exe"],
+        ToolKind::ITaxViewer => &["itaxviewer.exe", "javaw.exe", "java.exe"],
+    }
+}
+
+fn resolve_target_process_dirs(kind: ToolKind, info: &InstalledToolInfo) -> Vec<PathBuf> {
+    if let Some(loc) = info.install_location.as_deref() {
+        let trimmed = loc.trim();
+        if !trimmed.is_empty() {
+            return vec![PathBuf::from(trimmed)];
+        }
+    }
+    fallback_paths(kind).iter().map(PathBuf::from).collect()
+}
+
+struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Chỉ đóng các tiến trình có tệp thực thi nằm BÊN TRONG thư mục cài đặt HTKK / iTaxViewer
+/// (sử dụng Win32 API `CreateToolhelp32Snapshot` + `QueryFullProcessImageNameW` + `TerminateProcess`,
+/// tương thích Windows 7 SP1 32/64-bit và Windows 10/11). Tuyệt đối KHÔNG `taskkill /IM javaw.exe` toàn cục.
+fn close_tool_processes_for_info(
+    kind: ToolKind,
+    info: &InstalledToolInfo,
+    tx: &Sender<WorkerEvent>,
+) {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
 
-    for exe_name in exe_names {
+    let target_dirs = resolve_target_process_dirs(kind, info);
+    let candidate_names = candidate_process_names(kind);
+    let self_pid = std::process::id();
+
+    send_log(
+        tx,
+        LogLevel::Info,
+        format!(
+            "Đang kiểm tra các tiến trình thuộc thư mục cài đặt {}...",
+            kind.display_name()
+        ),
+    );
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        send_log(
+            tx,
+            LogLevel::Warning,
+            "Không thể chụp danh sách tiến trình (CreateToolhelp32Snapshot thất bại). Bỏ qua bước đóng tiến trình.",
+        );
+        return;
+    }
+    let _snap_guard = OwnedHandle(snap);
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    let mut terminated_count: usize = 0;
+
+    while ok != 0 {
+        let pid = entry.th32ProcessID;
+        if pid != 0 && pid != self_pid {
+            let name_len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe_name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+            let exe_name_lower = exe_name.to_lowercase();
+
+            if candidate_names.contains(&exe_name_lower.as_str()) {
+                let raw_handle = unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid)
+                };
+                let (handle, can_terminate) = if !raw_handle.is_null() {
+                    (OwnedHandle(raw_handle), true)
+                } else {
+                    let query_only =
+                        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                    (OwnedHandle(query_only), false)
+                };
+
+                if !handle.0.is_null() {
+                    let mut buf = vec![0u16; 1024];
+                    let mut len = buf.len() as u32;
+                    let queried =
+                        unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut len) };
+                    if queried != 0 && len > 0 {
+                        let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+                        if is_process_target_in_dirs(&full_path, &target_dirs) {
+                            if can_terminate {
+                                let term_ok = unsafe { TerminateProcess(handle.0, 1) };
+                                if term_ok != 0 {
+                                    terminated_count += 1;
+                                    send_log(
+                                        tx,
+                                        LogLevel::Success,
+                                        format!("Đã dừng tiến trình PID {pid}: {full_path}"),
+                                    );
+                                } else {
+                                    send_log(
+                                        tx,
+                                        LogLevel::Warning,
+                                        format!(
+                                            "Không thể dừng tiến trình PID {pid}: {full_path}"
+                                        ),
+                                    );
+                                }
+                            } else {
+                                send_log(
+                                    tx,
+                                    LogLevel::Warning,
+                                    format!(
+                                        "Phát hiện tiến trình PID {pid} ({full_path}) nhưng không đủ quyền dừng."
+                                    ),
+                                );
+                            }
+                        } else {
+                            send_log(
+                                tx,
+                                LogLevel::Info,
+                                format!(
+                                    "Bỏ qua tiến trình PID {pid} nằm ngoài thư mục cài đặt {}: {full_path}",
+                                    kind.display_name()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+
+    if terminated_count == 0 {
         send_log(
             tx,
             LogLevel::Info,
-            format!("Đang kiểm tra và đóng tiến trình {exe_name} (nếu đang chạy)..."),
+            format!(
+                "Không có tiến trình {} nào đang chạy bên trong thư mục cài đặt mục tiêu.",
+                kind.display_name()
+            ),
         );
-        match Command::new("taskkill")
-            .args(["/F", "/IM", exe_name])
-            .output()
-        {
-            Ok(out) => {
-                if out.status.success() {
-                    send_log(tx, LogLevel::Success, format!("Đã đóng tiến trình {exe_name}."));
-                } else {
-                    send_log(
-                        tx,
-                        LogLevel::Info,
-                        format!("Không có tiến trình {exe_name} nào đang chạy."),
-                    );
-                }
-            }
-            Err(e) => {
-                send_log(
-                    tx,
-                    LogLevel::Warning,
-                    format!("Không thể chạy taskkill cho {exe_name}: {e}"),
-                );
-            }
-        }
     }
 }
 
@@ -1847,7 +2003,7 @@ fn run_uninstall_command(
             format!("Không tìm thấy lệnh gỡ cài đặt (UninstallString) trong Registry cho {name}.")
         })?;
 
-    close_tool_processes(kind, tx);
+    close_tool_processes_for_info(kind, info, tx);
 
     let code = execute_uninstall_step(silent_cmd, silent, manifest_silent_args, tx, name)?;
     if code == Some(0) {
@@ -1977,32 +2133,112 @@ pub fn sync_htkk_app_scheduler_version(
     Ok(true)
 }
 
-pub fn install_or_update_tool_with_options(
-    kind: ToolKind,
-    tool: &ToolManifest,
+/// Yêu cầu cài đặt thống nhất cho cả luồng chuẩn từ `manifest.json` (`expected_sha256: Some(...)`)
+/// lẫn luồng cài trực tiếp từ Cổng Thuế (`expected_sha256: None`).
+#[derive(Debug, Clone)]
+pub struct InstallRequest {
+    pub kind: ToolKind,
+    pub version: String,
+    pub download_url: String,
+    pub package_type: String,
+    pub installer_keyword: Option<String>,
+    pub silent_args: Vec<String>,
+    pub uninstall_silent_args: Vec<String>,
+    pub expected_sha256: Option<String>,
+}
+
+/// Kết quả xác minh phiên bản sau khi chạy bộ cài.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Verified { installed_version: String },
+    Unverified { message: String },
+}
+
+/// Chỉ khôi phục `DataFiles` từ ĐÚNG `session_backup_dir` vừa tạo trong chính phiên cài hiện tại.
+/// Nếu `session_backup_dir` là `None`, bỏ qua khôi phục — tuyệt đối không tìm lại backup cũ trên đĩa.
+pub fn restore_htkk_session_backup(
+    session_backup_dir: Option<&Path>,
+    target_dir: &Path,
+    tx: Option<&Sender<WorkerEvent>>,
+) -> Result<bool, String> {
+    let Some(bak_dir) = session_backup_dir else {
+        opt_log(
+            tx,
+            LogLevel::Info,
+            "Phiên cài hiện tại không tạo bản sao lưu DataFiles mới, bỏ qua bước khôi phục (không lấy backup cũ).",
+        );
+        return Ok(false);
+    };
+    restore_datafiles_from_backup(bak_dir, target_dir, tx)
+}
+
+/// Xác minh trung thực phiên bản sau khi cài đặt: chỉ trả về `Verified` khi quét lại đọc được
+/// phiên bản `Some(v)` với `v >= target_version`.
+pub fn verify_post_install_version(
+    installed: &InstalledToolInfo,
+    target_version: &str,
+    exit_code: Option<i32>,
+    tool_name: &str,
+) -> InstallOutcome {
+    if !installed.installed {
+        return InstallOutcome::Unverified {
+            message: format!(
+                "Cảnh báo: Chưa xác nhận được phiên bản mới sau khi cài {tool_name} v{target_version} (mã thoát trình cài: {exit_code:?}, chưa phát hiện {tool_name} trên máy). Vui lòng bấm 'Quét lại máy' hoặc kiểm tra thủ công."
+            ),
+        };
+    }
+
+    match installed.version.as_deref() {
+        Some(actual) if compare_versions(actual, target_version) != Ordering::Less => {
+            InstallOutcome::Verified {
+                installed_version: actual.to_string(),
+            }
+        }
+        Some(actual) => InstallOutcome::Unverified {
+            message: format!(
+                "Cảnh báo: Chưa xác nhận được phiên bản mới sau khi cài {tool_name} v{target_version} (trên máy đang đọc được v{actual}, mã thoát trình cài: {exit_code:?}). Vui lòng kiểm tra lại hoặc bấm 'Quét lại máy'."
+            ),
+        },
+        None => InstallOutcome::Unverified {
+            message: format!(
+                "Cảnh báo: Chưa xác nhận được phiên bản mới sau khi cài {tool_name} v{target_version} (không đọc được số phiên bản, mã thoát trình cài: {exit_code:?}). Vui lòng kiểm tra lại hoặc bấm 'Quét lại máy'."
+            ),
+        },
+    }
+}
+
+/// Hàm cài đặt thống nhất duy nhất dùng chung cho cả `manifest.json` và Cổng Dịch vụ công Thuế.
+/// Đảm bảo tải -> kiểm tra SHA-256 (hoặc > 1 MB + magic bytes) -> giải nén thử 100% -> tìm bộ cài
+/// HOÀN TẤT TRƯỚC KHI sao lưu DataFiles -> dừng tiến trình theo đường dẫn -> gỡ bản cũ -> cài bản mới
+/// -> khôi phục từ đúng `session_backup_dir` -> xác minh phiên bản sau cài đặt.
+pub fn execute_install_tool(
+    req: &InstallRequest,
     allow_skip_backup: bool,
     tx: &Sender<WorkerEvent>,
-) -> Result<(), ToolOpError> {
+) -> Result<InstallOutcome, ToolOpError> {
+    let kind = req.kind;
     let name = kind.display_name();
-    send_log(
-        tx,
-        LogLevel::Info,
-        format!("=== Bắt đầu cài đặt / cập nhật {name} v{} ===", tool.version),
-    );
 
-    let old_info = detect_installed_tool(kind);
-    let mut htkk_backup_dir: Option<PathBuf> = None;
-
-    if kind == ToolKind::Htkk {
-        // CHỐT CHẶN AN TOÀN: Nếu HTKK đang cài trên máy nhưng không thấy DataFiles -> chặn chờ xác nhận
-        htkk_backup_dir = backup_htkk_datafiles_checked(&old_info, allow_skip_backup, tx)?;
+    if req.expected_sha256.is_some() {
+        send_log(
+            tx,
+            LogLevel::Info,
+            format!("=== Bắt đầu cài đặt / cập nhật {name} v{} (xác minh SHA-256 từ manifest.json) ===", req.version),
+        );
+    } else {
+        send_log(
+            tx,
+            LogLevel::Warning,
+            format!(
+                "=== Bắt đầu cài đặt trực tiếp {name} v{} từ Cổng Thuế (chưa có SHA-256 đối chiếu trên manifest.json) ===",
+                req.version
+            ),
+        );
     }
 
     let work_dir = temp_work_dir().map_err(ToolOpError::Failed)?;
-    let pkg_type = tool.package_type.trim().to_lowercase();
-    let stage = format!("Đang tải {name} v{}", tool.version);
-
-    let url_lower = tool.download_url.to_lowercase();
+    let pkg_type = req.package_type.trim().to_lowercase();
+    let url_lower = req.download_url.to_lowercase();
     let download_ext = if pkg_type == "rar" || url_lower.ends_with(".rar") {
         "rar"
     } else if pkg_type == "zip" || url_lower.ends_with(".zip") {
@@ -2013,59 +2249,116 @@ pub fn install_or_update_tool_with_options(
         "exe"
     };
 
-    let downloaded_path = work_dir.join(format!("{name}_{}.{download_ext}", tool.version));
-    download_file(&tool.download_url, &downloaded_path, &stage, tx)
+    let tag_prefix = if req.expected_sha256.is_some() {
+        ""
+    } else {
+        "_gdt"
+    };
+    let downloaded_path = work_dir.join(format!("{name}{tag_prefix}_{}.{download_ext}", req.version));
+    let stage = format!("Đang tải {name} v{}", req.version);
+
+    // Bước 1: Tải xuống (download_file đã chặn Content-Type HTML & nội dung bắt đầu bằng <!doctype/<html)
+    download_file(&req.download_url, &downloaded_path, &stage, tx)
         .map_err(ToolOpError::Failed)?;
 
-    send_log(tx, LogLevel::Info, format!("Đang xác minh SHA-256 cho {name}..."));
-    verify_sha256_required(&downloaded_path, &tool.sha256).map_err(|e| {
-        send_log(tx, LogLevel::Error, &e);
-        ToolOpError::Failed(e)
-    })?;
-    send_log(tx, LogLevel::Success, format!("SHA-256 của {name} hợp lệ."));
+    // Bước 2: Kiểm tra toàn vẹn theo chế độ (SHA-256 bắt buộc hoặc kiểm tra dung lượng > 1 MB)
+    if let Some(expected) = req.expected_sha256.as_deref() {
+        send_log(tx, LogLevel::Info, format!("Đang xác minh SHA-256 cho {name}..."));
+        verify_sha256_required(&downloaded_path, expected).map_err(|e| {
+            send_log(tx, LogLevel::Error, &e);
+            ToolOpError::Failed(e)
+        })?;
+        send_log(tx, LogLevel::Success, format!("SHA-256 của {name} hợp lệ."));
+    } else {
+        let file_size = fs::metadata(&downloaded_path)
+            .map_err(|e| {
+                ToolOpError::Failed(format!("Không thể kiểm tra kích thước tệp đã tải: {e}"))
+            })?
+            .len();
+        if file_size <= MIN_INSTALLER_SIZE_BYTES {
+            let _ = fs::remove_file(&downloaded_path);
+            return Err(ToolOpError::Failed(format!(
+                "Lỗi an toàn: Tệp tải về cho {name} quá nhỏ ({file_size} bytes <= 1 MB). Đã hủy và xóa tệp tạm."
+            )));
+        }
+        send_log(
+            tx,
+            LogLevel::Success,
+            format!(
+                "Kiểm tra kích thước tệp hợp lệ: {:.2} MB (> 1 MB).",
+                file_size as f64 / (1024.0 * 1024.0)
+            ),
+        );
+    }
 
+    // Bước 3: Kiểm tra magic bytes & giải nén thử 100% vào thư mục tạm TRƯỚC KHI đụng tới bản đang cài / DataFiles
     let detected_archive = detect_archive_format(&downloaded_path).map_err(ToolOpError::Failed)?;
     let installer_path = if let Some(fmt) = detected_archive {
         send_log(
             tx,
             LogLevel::Info,
-            format!("Phát hiện gói nén định dạng {}...", fmt.label()),
+            format!("Kiểm tra magic bytes hợp lệ: {}.", fmt.label()),
         );
-        let extract_dir = work_dir.join(format!("{name}_extracted"));
-        match fmt {
-            ArchiveFormat::Zip => extract_zip(&downloaded_path, &extract_dir, tx)
-                .map_err(ToolOpError::Failed)?,
+        let extract_dir = work_dir.join(format!("{name}{tag_prefix}_extracted"));
+        let _ = tx.send(WorkerEvent::Progress {
+            downloaded: 1,
+            total: Some(1),
+            stage: format!("Đang kiểm tra & giải nén thử {name} v{}...", req.version),
+        });
+        let extract_res = match fmt {
+            ArchiveFormat::Zip => extract_zip(&downloaded_path, &extract_dir, tx),
             ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
-                extract_rar(&downloaded_path, &extract_dir, tx).map_err(ToolOpError::Failed)?
+                extract_rar(&downloaded_path, &extract_dir, tx)
             }
+        };
+        if let Err(e) = extract_res {
+            let _ = fs::remove_dir_all(&extract_dir);
+            let _ = fs::remove_file(&downloaded_path);
+            return Err(ToolOpError::Failed(format!(
+                "Giải nén thử thất bại ({e}). Chưa gỡ bản cũ và chưa thay đổi DataFiles."
+            )));
         }
 
         let found = find_installer(
             &extract_dir,
-            tool.installer_keyword.as_deref(),
+            req.installer_keyword.as_deref(),
             Some(name),
         )
         .ok_or_else(|| {
+            let _ = fs::remove_dir_all(&extract_dir);
+            let _ = fs::remove_file(&downloaded_path);
             ToolOpError::Failed(format!(
-                "Không tìm thấy file cài đặt (.exe/.msi) trong gói {} của {name}.",
+                "Không tìm thấy bộ cài (.exe/.msi) hợp lệ trong gói {} của {name}. Chưa gỡ bản cũ và chưa thay đổi DataFiles.",
                 fmt.label()
             ))
         })?;
         send_log(
             tx,
-            LogLevel::Info,
-            format!("Đã chọn bộ cài đặt: {}", found.display()),
+            LogLevel::Success,
+            format!(
+                "Đã giải nén thử thành công 100% và chọn bộ cài đặt: {}",
+                found.display()
+            ),
         );
         found
-    } else if matches!(pkg_type.as_str(), "zip" | "rar") {
+    } else if req.expected_sha256.is_none() || matches!(pkg_type.as_str(), "zip" | "rar") {
+        let _ = fs::remove_file(&downloaded_path);
         return Err(ToolOpError::Failed(format!(
-            "Tệp tải về cho {name} không có chữ ký định dạng nén ZIP/RAR hợp lệ ({}).",
-            downloaded_path.display()
+            "Lỗi an toàn: Tệp tải về cho {name} không có chữ ký định dạng ZIP / RAR4 / RAR5 hợp lệ. Chưa gỡ bản cũ và chưa thay đổi DataFiles."
         )));
     } else {
         downloaded_path
     };
 
+    // Bước 4: CHỈ SAU KHI gói cài đặt đã sẵn sàng & giải nén hợp lệ mới kiểm tra/sao lưu DataFiles
+    let old_info = detect_installed_tool(kind);
+    let session_backup_dir: Option<PathBuf> = if kind == ToolKind::Htkk {
+        backup_htkk_datafiles_checked(&old_info, allow_skip_backup, tx)?
+    } else {
+        None
+    };
+
+    // Bước 5: Dừng tiến trình theo đúng đường dẫn cài đặt & gỡ bản cũ (nếu có)
     if old_info.installed
         && (old_info.quiet_uninstall_string.is_some() || old_info.uninstall_string.is_some())
     {
@@ -2074,43 +2367,55 @@ pub fn install_or_update_tool_with_options(
             total: Some(1),
             stage: format!("Đang gỡ {name} phiên bản cũ..."),
         });
-        run_uninstall_command(kind, &old_info, true, &tool.uninstall_silent_args, tx)
+        run_uninstall_command(kind, &old_info, true, &req.uninstall_silent_args, tx)
             .map_err(ToolOpError::Failed)?;
     } else {
-        close_tool_processes(kind, tx);
+        close_tool_processes_for_info(kind, &old_info, tx);
     }
 
+    // Bước 6: Cài đặt bản mới
     let _ = tx.send(WorkerEvent::Progress {
         downloaded: 1,
         total: Some(1),
-        stage: format!("Đang cài đặt {name}..."),
+        stage: format!("Đang cài đặt {name} v{}...", req.version),
     });
-
-    run_installer(kind, &tool.version, &installer_path, &tool.silent_args, tx)
+    let exit_code = run_installer(kind, &req.version, &installer_path, &req.silent_args, tx)
         .map_err(ToolOpError::Failed)?;
 
+    // Bước 7: Khôi phục DataFiles CHỈ từ session_backup_dir của chính phiên này (tuyệt đối không đọc backup cũ)
+    let post_info = detect_installed_tool(kind);
     if kind == ToolKind::Htkk {
-        let htkk_pre = detect_installed_tool(ToolKind::Htkk);
-        let restore_src = htkk_backup_dir
-            .or_else(|| find_latest_backup_dir(Path::new(HTKK_BACKUP_ROOT)));
-        if let Some(bak_dir) = restore_src {
-            let target_dir = resolve_htkk_target_datafiles_dir(Some(&htkk_pre));
-            restore_datafiles_from_backup(&bak_dir, &target_dir, Some(tx))
+        if session_backup_dir.is_some() {
+            let target_dir = resolve_htkk_target_datafiles_dir(Some(&post_info));
+            restore_htkk_session_backup(session_backup_dir.as_deref(), &target_dir, Some(tx))
                 .map_err(ToolOpError::Failed)?;
+        } else {
+            let _ = restore_htkk_session_backup(None, Path::new(""), Some(tx));
         }
+    }
 
-        let install_dir = htkk_pre
-            .install_location
-            .as_deref()
-            .map(PathBuf::from)
-            .or_else(|| {
-                resolve_htkk_target_datafiles_dir(Some(&htkk_pre))
-                    .parent()
-                    .map(Path::to_path_buf)
-            });
-        if let Some(dir) = install_dir {
-            if let Err(e) = sync_htkk_app_scheduler_version(&dir, &tool.version, Some(tx)) {
-                send_log(tx, LogLevel::Warning, e);
+    // Bước 8: Xác minh trung thực phiên bản thực tế sau khi cài
+    let outcome = verify_post_install_version(&post_info, &req.version, exit_code, name);
+
+    if kind == ToolKind::Htkk {
+        if let InstallOutcome::Verified {
+            ref installed_version,
+        } = outcome
+        {
+            let install_dir = post_info
+                .install_location
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| {
+                    resolve_htkk_target_datafiles_dir(Some(&post_info))
+                        .parent()
+                        .map(Path::to_path_buf)
+                });
+            if let Some(dir) = install_dir {
+                if let Err(e) = sync_htkk_app_scheduler_version(&dir, installed_version, Some(tx))
+                {
+                    send_log(tx, LogLevel::Warning, e);
+                }
             }
         }
     }
@@ -2119,7 +2424,26 @@ pub fn install_or_update_tool_with_options(
     let itaxviewer = detect_installed_tool(ToolKind::ITaxViewer);
     let _ = tx.send(WorkerEvent::InstalledRefreshed { htkk, itaxviewer });
 
-    Ok(())
+    Ok(outcome)
+}
+
+pub fn install_or_update_tool_with_options(
+    kind: ToolKind,
+    tool: &ToolManifest,
+    allow_skip_backup: bool,
+    tx: &Sender<WorkerEvent>,
+) -> Result<InstallOutcome, ToolOpError> {
+    let req = InstallRequest {
+        kind,
+        version: tool.version.clone(),
+        download_url: tool.download_url.clone(),
+        package_type: tool.package_type.clone(),
+        installer_keyword: tool.installer_keyword.clone(),
+        silent_args: tool.silent_args.clone(),
+        uninstall_silent_args: tool.uninstall_silent_args.clone(),
+        expected_sha256: Some(tool.sha256.clone()),
+    };
+    execute_install_tool(&req, allow_skip_backup, tx)
 }
 
 #[allow(dead_code)]
@@ -2127,180 +2451,36 @@ pub fn install_or_update_tool(
     kind: ToolKind,
     tool: &ToolManifest,
     tx: &Sender<WorkerEvent>,
-) -> Result<(), String> {
+) -> Result<InstallOutcome, String> {
     install_or_update_tool_with_options(kind, tool, false, tx).map_err(|e| e.to_string())
 }
 
-/// Cài đặt trực tiếp từ Cổng Dịch vụ công Thuế (chưa có SHA-256 trên manifest.json).
-/// Bắt buộc giữ nguyên toàn bộ rào chắn an toàn: chặn HTML, kiểm tra dung lượng > 1 MB,
-/// kiểm tra magic bytes ZIP/RAR4/RAR5, và GIẢI NÉN THỬ THÀNH CÔNG 100% VÀO THƯ MỤC TẠM
-/// TRƯỚC KHI sao lưu DataFiles -> gỡ bản cũ -> cài bản mới -> khôi phục & đối chiếu DataFiles.
 pub fn install_direct_from_gdt_with_options(
     gdt: &GdtToolInfo,
     allow_skip_backup: bool,
     tx: &Sender<WorkerEvent>,
-) -> Result<(), ToolOpError> {
-    let kind = gdt.kind;
-    let name = kind.display_name();
-    send_log(
-        tx,
-        LogLevel::Warning,
-        format!(
-            "=== Cài đặt trực tiếp {name} v{} từ Cổng Thuế (chưa có SHA-256 đối chiếu trên manifest.json) ===",
-            gdt.version
-        ),
-    );
-
-    let work_dir = temp_work_dir().map_err(ToolOpError::Failed)?;
-    let pkg_type = gdt.package_type.trim().to_lowercase();
-    let download_ext = if pkg_type == "rar" { "rar" } else { "zip" };
-    let downloaded_path = work_dir.join(format!("{name}_gdt_{}.{download_ext}", gdt.version));
-    let stage = format!("Đang tải {name} v{} từ Cổng Thuế", gdt.version);
-
-    // Bước 1: Tải xuống (chặn HTML trong Content-Type và nội dung đầu tệp)
-    download_file(&gdt.download_url, &downloaded_path, &stage, tx)
-        .map_err(ToolOpError::Failed)?;
-
-    // Bước 2: Kiểm tra dung lượng thực tế (> 1 MB)
-    let file_size = fs::metadata(&downloaded_path)
-        .map_err(|e| ToolOpError::Failed(format!("Không thể kiểm tra kích thước tệp đã tải: {e}")))?
-        .len();
-    if file_size <= MIN_INSTALLER_SIZE_BYTES {
-        let _ = fs::remove_file(&downloaded_path);
-        return Err(ToolOpError::Failed(format!(
-            "Lỗi an toàn: Tệp tải về cho {name} quá nhỏ ({file_size} bytes <= 1 MB). Đã hủy và xóa tệp tạm."
-        )));
-    }
-    send_log(
-        tx,
-        LogLevel::Success,
-        format!(
-            "Kiểm tra kích thước tệp hợp lệ: {:.2} MB (> 1 MB).",
-            file_size as f64 / (1024.0 * 1024.0)
-        ),
-    );
-
-    // Bước 3: Kiểm tra magic bytes ZIP / RAR4 / RAR5
-    let fmt = detect_archive_format(&downloaded_path)
-        .map_err(ToolOpError::Failed)?
-        .ok_or_else(|| {
-            let _ = fs::remove_file(&downloaded_path);
-            ToolOpError::Failed(format!(
-                "Lỗi an toàn: Tệp tải về cho {name} không có chữ ký định dạng ZIP / RAR4 / RAR5 hợp lệ. Đã hủy và xóa tệp tạm."
-            ))
-        })?;
-    send_log(
-        tx,
-        LogLevel::Success,
-        format!("Kiểm tra magic bytes hợp lệ: {}.", fmt.label()),
-    );
-
-    // Bước 4: Giải nén thử thành công 100% vào thư mục tạm TRƯỚC KHI đụng tới bản đang cài / DataFiles
-    let extract_dir = work_dir.join(format!("{name}_gdt_extracted"));
-    let _ = tx.send(WorkerEvent::Progress {
-        downloaded: 1,
-        total: Some(1),
-        stage: format!("Đang kiểm tra & giải nén thử {name} v{}...", gdt.version),
-    });
-    let extract_res = match fmt {
-        ArchiveFormat::Zip => extract_zip(&downloaded_path, &extract_dir, tx),
-        ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => extract_rar(&downloaded_path, &extract_dir, tx),
-    };
-    if let Err(e) = extract_res {
-        let _ = fs::remove_dir_all(&extract_dir);
-        let _ = fs::remove_file(&downloaded_path);
-        return Err(ToolOpError::Failed(format!(
-            "Giải nén thử thất bại ({e}). Chưa gỡ bản cũ và chưa thay đổi DataFiles."
-        )));
-    }
-
-    let installer_keyword = if kind == ToolKind::Htkk {
-        Some("setup")
-    } else {
-        None
-    };
-    let installer_path = find_installer(&extract_dir, installer_keyword, Some(name)).ok_or_else(|| {
-        let _ = fs::remove_dir_all(&extract_dir);
-        let _ = fs::remove_file(&downloaded_path);
-        ToolOpError::Failed(format!(
-            "Không tìm thấy bộ cài (.exe/.msi) hợp lệ trong gói {} của {name}. Chưa gỡ bản cũ và chưa thay đổi DataFiles.",
-            fmt.label()
-        ))
-    })?;
-    send_log(
-        tx,
-        LogLevel::Success,
-        format!(
-            "Đã giải nén thử thành công 100% và xác định bộ cài: {}",
-            installer_path.display()
-        ),
-    );
-
-    // Bước 5: Chỉ SAU KHI giải nén thử 100% thành công mới sao lưu DataFiles -> gỡ bản cũ -> cài bản mới -> khôi phục & đối chiếu
-    let old_info = detect_installed_tool(kind);
-    let mut htkk_backup_dir: Option<PathBuf> = None;
-
-    if kind == ToolKind::Htkk {
-        htkk_backup_dir = backup_htkk_datafiles_checked(&old_info, allow_skip_backup, tx)?;
-    }
-
-    if old_info.installed
-        && (old_info.quiet_uninstall_string.is_some() || old_info.uninstall_string.is_some())
-    {
-        let _ = tx.send(WorkerEvent::Progress {
-            downloaded: 1,
-            total: Some(1),
-            stage: format!("Đang gỡ {name} phiên bản cũ..."),
-        });
-        run_uninstall_command(kind, &old_info, true, &[], tx).map_err(ToolOpError::Failed)?;
-    } else {
-        close_tool_processes(kind, tx);
-    }
-
-    let _ = tx.send(WorkerEvent::Progress {
-        downloaded: 1,
-        total: Some(1),
-        stage: format!("Đang cài đặt {name} v{}...", gdt.version),
-    });
-
-    let silent_args: Vec<String> = if kind == ToolKind::Htkk {
+) -> Result<InstallOutcome, ToolOpError> {
+    let silent_args = if gdt.kind == ToolKind::Htkk {
         vec!["/SILENT".to_string()]
     } else {
         Vec::new()
     };
-    run_installer(kind, &gdt.version, &installer_path, &silent_args, tx)
-        .map_err(ToolOpError::Failed)?;
-
-    if kind == ToolKind::Htkk {
-        let htkk_pre = detect_installed_tool(ToolKind::Htkk);
-        let restore_src = htkk_backup_dir
-            .or_else(|| find_latest_backup_dir(Path::new(HTKK_BACKUP_ROOT)));
-        if let Some(bak_dir) = restore_src {
-            let target_dir = resolve_htkk_target_datafiles_dir(Some(&htkk_pre));
-            restore_datafiles_from_backup(&bak_dir, &target_dir, Some(tx))
-                .map_err(ToolOpError::Failed)?;
-        }
-        let install_dir = htkk_pre
-            .install_location
-            .as_deref()
-            .map(PathBuf::from)
-            .or_else(|| {
-                resolve_htkk_target_datafiles_dir(Some(&htkk_pre))
-                    .parent()
-                    .map(Path::to_path_buf)
-            });
-        if let Some(dir) = install_dir {
-            if let Err(e) = sync_htkk_app_scheduler_version(&dir, &gdt.version, Some(tx)) {
-                send_log(tx, LogLevel::Warning, e);
-            }
-        }
-    }
-
-    let htkk = detect_installed_tool(ToolKind::Htkk);
-    let itaxviewer = detect_installed_tool(ToolKind::ITaxViewer);
-    let _ = tx.send(WorkerEvent::InstalledRefreshed { htkk, itaxviewer });
-
-    Ok(())
+    let installer_keyword = if gdt.kind == ToolKind::Htkk {
+        Some("setup".to_string())
+    } else {
+        None
+    };
+    let req = InstallRequest {
+        kind: gdt.kind,
+        version: gdt.version.clone(),
+        download_url: gdt.download_url.clone(),
+        package_type: gdt.package_type.clone(),
+        installer_keyword,
+        silent_args,
+        uninstall_silent_args: Vec::new(),
+        expected_sha256: None,
+    };
+    execute_install_tool(&req, allow_skip_backup, tx)
 }
 
 pub fn uninstall_tool_with_options(
@@ -2995,5 +3175,135 @@ mod tests {
         assert_eq!(f3, "iTaxViewer 2.9.6.zip");
         assert_eq!(extract_version_from_text(&f3).as_deref(), Some("2.9.6"));
         assert_eq!(extract_version_from_text("installer_no_ver.exe"), None);
+    }
+
+    #[test]
+    fn test_is_process_target_in_dirs() {
+        let itax_dirs = vec![
+            PathBuf::from(r"C:\Program Files (x86)\iTax Viewer"),
+            PathBuf::from(r"C:\Program Files (x86)\iTaxViewer"),
+        ];
+        let htkk_dirs = vec![PathBuf::from(r"C:\Program Files (x86)\HTKK")];
+
+        // Khớp tiến trình Java / exe bên trong thư mục iTax Viewer hoặc HTKK
+        assert!(is_process_target_in_dirs(
+            r"C:\Program Files (x86)\iTax Viewer\jre\bin\javaw.exe",
+            &itax_dirs
+        ));
+        assert!(is_process_target_in_dirs(
+            r"\\?\c:\program files (x86)\itaxviewer\iTaxViewer.exe",
+            &itax_dirs
+        ));
+        assert!(is_process_target_in_dirs(
+            r"C:\Program Files (x86)\HTKK\Project\HTKK.exe",
+            &htkk_dirs
+        ));
+
+        // Bỏ qua javaw.exe của hệ thống hoặc ứng dụng khác (chữ ký số, ngân hàng, thư mục gần giống)
+        assert!(!is_process_target_in_dirs(
+            r"C:\Program Files\Java\jre1.8.0_401\bin\javaw.exe",
+            &itax_dirs
+        ));
+        assert!(!is_process_target_in_dirs(
+            r"C:\Program Files (x86)\iTax Viewer Extra\jre\bin\javaw.exe",
+            &itax_dirs
+        ));
+        assert!(!is_process_target_in_dirs(
+            r"C:\eToken\TokenManager\javaw.exe",
+            &itax_dirs
+        ));
+        assert!(!is_process_target_in_dirs("", &itax_dirs));
+    }
+
+    #[test]
+    fn test_verify_post_install_version() {
+        let missing = InstalledToolInfo {
+            installed: false,
+            ..Default::default()
+        };
+        assert!(matches!(
+            verify_post_install_version(&missing, "5.8.9", Some(0), "HTKK"),
+            InstallOutcome::Unverified { .. }
+        ));
+
+        let unknown_ver = InstalledToolInfo {
+            installed: true,
+            version: None,
+            ..Default::default()
+        };
+        assert!(matches!(
+            verify_post_install_version(&unknown_ver, "5.8.9", Some(0), "HTKK"),
+            InstallOutcome::Unverified { .. }
+        ));
+
+        let older_ver = InstalledToolInfo {
+            installed: true,
+            version: Some("5.8.7".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            verify_post_install_version(&older_ver, "5.8.9", Some(0), "HTKK"),
+            InstallOutcome::Unverified { .. }
+        ));
+
+        let exact_ver = InstalledToolInfo {
+            installed: true,
+            version: Some("5.8.9".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            verify_post_install_version(&exact_ver, "5.8.9", Some(0), "HTKK"),
+            InstallOutcome::Verified {
+                installed_version: "5.8.9".to_string()
+            }
+        );
+
+        let newer_ver = InstalledToolInfo {
+            installed: true,
+            version: Some("5.9.0".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            verify_post_install_version(&newer_ver, "5.8.9", Some(0), "HTKK"),
+            InstallOutcome::Verified {
+                installed_version: "5.9.0".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_restore_htkk_session_backup_ignores_stale_backups() {
+        let base = std::env::temp_dir().join(format!(
+            "tax_updater_session_bak_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backup_root = base.join("HTKK_Backup");
+        let stale_bak = backup_root.join("DataFiles_20250101_000000");
+        let current_bak = backup_root.join("DataFiles_20261225_170000");
+        let target_dir = base.join("HTKK_New").join("DataFiles");
+
+        fs::create_dir_all(&stale_bak).unwrap();
+        fs::write(stale_bak.join("old_stale.xml"), b"stale").unwrap();
+        fs::create_dir_all(&current_bak).unwrap();
+        fs::write(current_bak.join("current.xml"), b"fresh").unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+
+        // Khi session_backup_dir là None -> KHÔNG được phép đọc stale_bak
+        let did_restore = restore_htkk_session_backup(None, &target_dir, None).unwrap();
+        assert!(!did_restore);
+        assert!(!target_dir.join("old_stale.xml").exists());
+        assert!(!target_dir.join("current.xml").exists());
+
+        // Khi session_backup_dir là Some(current_bak) -> chỉ khôi phục từ current_bak
+        let did_restore_cur =
+            restore_htkk_session_backup(Some(&current_bak), &target_dir, None).unwrap();
+        assert!(did_restore_cur);
+        assert!(target_dir.join("current.xml").is_file());
+        assert!(!target_dir.join("old_stale.xml").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

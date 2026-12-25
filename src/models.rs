@@ -136,7 +136,7 @@ pub enum WorkerEvent {
         checked_paths: String,
     },
     TaskFinished {
-        success: bool,
+        level: LogLevel,
         message: String,
     },
     SelfUpdateRestarting,
