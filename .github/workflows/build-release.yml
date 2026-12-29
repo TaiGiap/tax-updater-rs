@@ -20,29 +20,36 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain (i686-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (pinned 1.100.0, i686-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.0"
           targets: i686-pc-windows-msvc
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: i686-pc-windows-msvc
+          key: i686-pc-windows-msvc-1.100.0
 
       - name: Run unit tests (i686-pc-windows-msvc)
         run: cargo test --target i686-pc-windows-msvc
 
-      - name: Download YY-Thunks for Windows 7 (x86)
+      - name: Download pinned YY-Thunks v1.2.3 for Windows 7 (x86) & verify SHA-256
         shell: pwsh
         run: |
-          $rel = Invoke-RestMethod "https://api.github.com/repos/Chuyu-Team/YY-Thunks/releases/latest"
-          $asset = $rel.assets | Where-Object { $_.name -eq "YY-Thunks-Objs.zip" } | Select-Object -First 1
-          if (-not $asset) { throw "YY-Thunks-Objs.zip asset not found in latest release" }
+          $yyTag = "v1.2.3"
+          $expectedSha256 = "4dc68ec8784e0afed7284e4393aec672873608161c3a5ae52faf618875d95b81"
+          $assetUrl = "https://github.com/Chuyu-Team/YY-Thunks/releases/download/$yyTag/YY-Thunks-Objs.zip"
           $thunksDir = Join-Path $env:RUNNER_TEMP "yy-thunks"
           New-Item -ItemType Directory -Force -Path $thunksDir | Out-Null
           $zipPath = Join-Path $thunksDir "YY-Thunks-Objs.zip"
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
+          Write-Host "Downloading pinned YY-Thunks $yyTag from $assetUrl"
+          Invoke-WebRequest -Uri $assetUrl -OutFile $zipPath -UseBasicParsing
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLower()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "YY-Thunks SHA-256 mismatch! expected=$expectedSha256 actual=$actualSha256"
+          }
+          Write-Host "YY-Thunks SHA-256 verified: $actualSha256"
           Expand-Archive -Path $zipPath -DestinationPath $thunksDir -Force
           $obj = Get-ChildItem -Path $thunksDir -Recurse -Filter "YY_Thunks_for_Win7.obj" | Where-Object { $_.FullName -match "\\x86\\" } | Select-Object -First 1
           if (-not $obj) { throw "objs/x86/YY_Thunks_for_Win7.obj not found after extraction" }

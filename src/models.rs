@@ -107,14 +107,40 @@ pub struct GdtDirectConfirm {
     pub manifest_version: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstallOptions {
+    pub allow_skip_backup: bool,
+    pub allow_force_close: bool,
+    pub allow_unverified_authenticode: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProcessInfo {
+    pub pid: u32,
+    pub exe_path: String,
+}
+
 #[derive(Debug, Clone)]
-pub enum PendingHtkkAction {
+pub enum PendingToolActionKind {
     InstallOrUpdate {
         htkk: ToolManifest,
         itaxviewer_after: Option<ToolManifest>,
     },
+    InstallManifestSingle {
+        kind: ToolKind,
+        tool: ToolManifest,
+    },
     InstallDirectFromGdt(GdtToolInfo),
-    Uninstall(InstalledToolInfo),
+    Uninstall {
+        kind: ToolKind,
+        info: InstalledToolInfo,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingToolAction {
+    pub kind: PendingToolActionKind,
+    pub options: InstallOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -131,13 +157,25 @@ pub enum WorkerEvent {
         htkk: InstalledToolInfo,
         itaxviewer: InstalledToolInfo,
     },
+    ToolProcessesRunning {
+        action: PendingToolAction,
+        tool_name: String,
+        processes: Vec<RunningProcessInfo>,
+    },
     HtkkDataFilesMissing {
-        action: PendingHtkkAction,
+        action: PendingToolAction,
         checked_paths: String,
+    },
+    AuthenticodeConfirmNeeded {
+        action: PendingToolAction,
+        tool_name: String,
+        file_path: String,
+        detail: String,
     },
     TaskFinished {
         level: LogLevel,
         message: String,
+        reboot_required: bool,
     },
     SelfUpdateRestarting,
 }
