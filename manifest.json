@@ -1,8 +1,8 @@
 {
   "app": {
-    "version": "1.3.1",
-    "download_url": "https://github.com/TaiGiap/tax-updater-rs/releases/download/v1.3.1/tax_updater-windows-x86.zip",
-    "sha256": "b64158d98d51403acb1a4fd643b9a1be179071aef5b8d6a3dd809b799c94e441"
+    "version": "1.4.0",
+    "download_url": "https://github.com/TaiGiap/tax-updater-rs/releases/download/v1.4.0/tax_updater-windows-x86.zip",
+    "sha256": "5967699afb9907706724428b7b75ceaf1fc37e390037a26a0a1a1814d627de04"
   },
   "htkk": {
     "version": "5.8.9",
