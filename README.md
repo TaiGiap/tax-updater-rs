@@ -4,7 +4,7 @@
 
 ## Tải phần mềm
 
-- **Tải bản mới nhất (v1.4.0):** [Tải tại trang Releases](https://github.com/TaiGiap/tax-updater-rs/releases/latest) — mở mục **Assets**, tải file `tax_updater-windows-x86.zip` và giải nén để lấy `tax_updater.exe`.
+- **Tải bản mới nhất (v1.4.1):** [Tải tại trang Releases](https://github.com/TaiGiap/tax-updater-rs/releases/latest) — mở mục **Assets**, tải file `tax_updater-windows-x86.zip` và giải nén để lấy `tax_updater.exe`.
 - **Xem tất cả các bản phát hành:** [Danh sách Releases](https://github.com/TaiGiap/tax-updater-rs/releases).
 
 ## Hệ điều hành hỗ trợ
@@ -20,7 +20,7 @@
 3. **Lưu tờ khai và đóng HTKK / iTaxViewer** trước khi bấm cập nhật (nếu phần mềm đang chạy, ứng dụng sẽ nhắc bạn đóng trước khi sao lưu dữ liệu).
 4. Đợi ứng dụng quét trạng thái máy và tải cấu hình `manifest.json`, sau đó:
    - Bấm **Cập nhật / Cài lại** (hoặc **Cập nhật tất cả**) để cài phiên bản đã xác thực SHA-256 từ `manifest.json`.
-   - Hoặc bấm **Kiểm tra từ Cổng Thuế** để kiểm tra trực tiếp liên kết tải mới nhất từ Cổng Dịch vụ công Thuế (nút này chỉ hiển thị kết quả lên từng thẻ, không tự cài đặt). Nếu phát hiện bản mới chưa kịp cập nhật lên `manifest.json`, bạn có thể bấm **Cài từ Cổng Thuế** trên thẻ tương ứng để xác nhận cài trực tiếp (có kiểm tra định dạng, giải nén thử và chữ ký số Authenticode).
+   - Hoặc bấm **Kiểm tra từ Cổng Thuế** để kiểm tra trực tiếp liên kết tải mới nhất từ Cổng Dịch vụ công Thuế (nút này chỉ hiển thị kết quả lên từng thẻ, không tự cài đặt). Nếu phát hiện bản mới chưa kịp cập nhật lên `manifest.json`, thẻ sẽ đổi sang cảnh báo màu vàng rõ ràng (không báo nhầm "Đã ở phiên bản mới nhất") để bạn bấm **Cài từ Cổng Thuế** xác nhận cài trực tiếp (có kiểm tra định dạng, giải nén thử và chữ ký số Authenticode).
 
 ## Bảo vệ dữ liệu tờ khai HTKK (`C:\HTKK_Backup\`)
 
