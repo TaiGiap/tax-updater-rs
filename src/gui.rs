@@ -1278,6 +1278,35 @@ impl TaxUpdaterApp {
 
                 ui.add_space(4.0);
 
+                let gdt_opt = self.gdt_tools.iter().find(|t| t.kind == kind).cloned();
+                let mut gdt_direct_candidate: Option<GdtToolInfo> = None;
+                let gdt_matches_manifest = gdt_opt
+                    .as_ref()
+                    .and_then(|gdt| self.gdt_tool_matches_manifest(gdt))
+                    .is_some();
+                let gdt_newer_than_manifest = gdt_opt
+                    .as_ref()
+                    .map(|gdt| {
+                        !gdt_matches_manifest
+                            && remote
+                                .map(|r| compare_versions(&r.version, &gdt.version) == Ordering::Less)
+                                .unwrap_or(true)
+                    })
+                    .unwrap_or(false);
+                let gdt_newer_than_local = gdt_opt
+                    .as_ref()
+                    .map(|gdt| {
+                        !installed.installed
+                            || installed
+                                .version
+                                .as_deref()
+                                .map(|lv| compare_versions(lv, &gdt.version) == Ordering::Less)
+                                .unwrap_or(true)
+                    })
+                    .unwrap_or(false);
+                let gdt_overrides_up_to_date = gdt_newer_than_manifest && gdt_newer_than_local;
+                let mut showed_gdt_newer_banner = false;
+
                 if let Some(r) = remote {
                     ui.label(format!(
                         "Phiên bản mới nhất: v{} ({})",
@@ -1285,31 +1314,54 @@ impl TaxUpdaterApp {
                         r.package_type.to_uppercase()
                     ));
 
-                    let (status_text, status_color) =
-                        match (installed.installed, installed.version.as_deref()) {
-                            (false, _) => ("Chưa cài đặt", egui::Color32::from_rgb(240, 180, 70)),
-                            (true, Some(lv)) => match compare_versions(lv, &r.version) {
-                                Ordering::Less => (
-                                    "Có bản cập nhật mới",
-                                    egui::Color32::from_rgb(100, 190, 255),
-                                ),
-                                Ordering::Equal | Ordering::Greater => (
-                                    "Đã ở phiên bản mới nhất",
-                                    egui::Color32::from_rgb(100, 220, 120),
-                                ),
-                            },
-                            (true, None) => (
-                                "Cần kiểm tra / cài lại",
+                    match (installed.installed, installed.version.as_deref()) {
+                        (false, _) => {
+                            ui.colored_label(
                                 egui::Color32::from_rgb(240, 180, 70),
-                            ),
-                        };
-                    ui.colored_label(status_color, status_text);
+                                "Chưa cài đặt",
+                            );
+                        }
+                        (true, Some(lv)) => match compare_versions(lv, &r.version) {
+                            Ordering::Less => {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(100, 190, 255),
+                                    "Có bản cập nhật mới",
+                                );
+                            }
+                            Ordering::Equal | Ordering::Greater => {
+                                if let Some(gdt) = gdt_opt.as_ref().filter(|_| gdt_overrides_up_to_date)
+                                {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(240, 200, 90),
+                                        format!(
+                                            "Cổng Thuế đã có bản mới hơn (v{}) — Chưa cập nhật lên manifest.json",
+                                            gdt.version
+                                        ),
+                                    );
+                                    render_small_wrapped(
+                                        ui,
+                                        "Bạn có thể bấm \"Cài từ Cổng Thuế\" để cài ngay (chưa có SHA-256 đối chiếu) hoặc chờ manifest cập nhật."
+                                            .to_string(),
+                                    );
+                                    showed_gdt_newer_banner = true;
+                                } else {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(100, 220, 120),
+                                        "Đã ở phiên bản mới nhất",
+                                    );
+                                }
+                            }
+                        },
+                        (true, None) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(240, 180, 70),
+                                "Cần kiểm tra / cài lại",
+                            );
+                        }
+                    }
                 } else {
                     ui.weak("Chưa có dữ liệu từ manifest.json");
                 }
-
-                let gdt_opt = self.gdt_tools.iter().find(|t| t.kind == kind).cloned();
-                let mut gdt_direct_candidate: Option<GdtToolInfo> = None;
 
                 if let Some(ref gdt) = gdt_opt {
                     let gdt_text = format!(
@@ -1328,16 +1380,18 @@ impl TaxUpdaterApp {
                             egui::Color32::from_rgb(100, 220, 120),
                             format!("{gdt_text} — Đã ở phiên bản mới nhất trên Cổng Thuế"),
                         );
-                    } else if self.gdt_tool_matches_manifest(gdt).is_some() {
+                    } else if gdt_matches_manifest {
                         ui.colored_label(
                             egui::Color32::from_rgb(100, 190, 255),
                             format!("{gdt_text} — Khớp manifest.json (đã có SHA-256)"),
                         );
                     } else {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(240, 200, 90),
-                            format!("{gdt_text} — Bản mới chưa có SHA-256 trên manifest.json"),
-                        );
+                        if !showed_gdt_newer_banner {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(240, 200, 90),
+                                format!("{gdt_text} — Bản mới chưa có SHA-256 trên manifest.json"),
+                            );
+                        }
                         gdt_direct_candidate = Some(gdt.clone());
                     }
                 }
